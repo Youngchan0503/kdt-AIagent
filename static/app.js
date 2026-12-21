@@ -13,6 +13,18 @@
   const num = (n) => Math.round(n).toLocaleString('ko-KR');
   const won = (n) => `${num(n)}원`;
   const rewardText = (item) => item.reward ? num(item.reward) + item.reward_unit : '0원';
+  const isPointUnit = (unit) => Boolean(unit) && !String(unit).startsWith('원');
+  const cashEquivText = (item) => {
+    if (!item.reward || !isPointUnit(item.reward_unit)) return '';
+    const cash = item.expected_discount ?? item.discount ?? 0;
+    const approx = cash !== item.reward ? '약 ' : '';
+    return `현금 환산 ${approx}${won(cash)}`;
+  };
+  const rewardWithCash = (item) => {
+    if (!item.reward) return '0원';
+    const cash = cashEquivText(item);
+    return cash ? `${rewardText(item)} (${cash})` : rewardText(item);
+  };
   const manwon = (n) => (n >= 10000 && n % 10000 === 0 ? `${n / 10000}만 원` : won(n));
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -258,7 +270,7 @@
       disc.querySelector('.meter-val').innerHTML = `남은 한도 <b>${num(remain)}</b> / ${num(c.max_discount)}${c.kind === "m" ? "M" : "원"}`;
       disc.querySelector('.meter-note').textContent = !c.max_discount ? '적용 한도 없음'
         : c.kind === 'm' ? (c.bonus_points ? '보너스 1만M 포함 · ' : '기본 적립 별도 · ') + won(c.used_discount) + ' 환산'
-        : remain === 0 ? '이번 달 한도 소진' : remainPct < 30 ? '한도가 얼마 남지 않았어요' : won(c.used_discount) + ' 혜택 예상';
+          : remain === 0 ? '이번 달 한도 소진' : remainPct < 30 ? '한도가 얼마 남지 않았어요' : won(c.used_discount) + ' 혜택 예상';
 
       requestAnimationFrame(() => {
         perf.querySelector('.bar-fill').style.width = `${perfPct}%`;
@@ -283,6 +295,7 @@
   }
 
   function renderTx(list, newId) {
+    if (window.renderCategoryPie) window.renderCategoryPie();
     if (!list.length) {
       $('#txBody').innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px">아직 기록된 결제 내역이 없습니다.</td></tr>';
       return;
@@ -398,9 +411,10 @@
         </div>
         <div class="rec-benefit">
           ${hasDisc
-            ? `<span class="rb-amount"><span id="recAmt">0</span><span class="unit">${esc(r.reward_unit)}</span></span><span class="rb-rate">${r.discount_rate}%</span>`
-            : `<span class="rb-amount none">예상 혜택 없음</span>${counted ? '<span class="rb-rate perf">실적 인정</span>' : ''}`}
+        ? `<span class="rb-amount"><span id="recAmt">0</span><span class="unit">${esc(r.reward_unit)}</span></span><span class="rb-rate" title="현금 환산 기준 실질 혜택률">${r.discount_rate}%</span>`
+        : `<span class="rb-amount none">예상 혜택 없음</span>${counted ? '<span class="rb-rate perf">실적 인정</span>' : ''}`}
         </div>
+        ${hasDisc && cashEquivText(r) ? `<p class="rb-cash">${esc(cashEquivText(r))}</p>` : ''}
         <p class="rec-reason">${esc(r.reason)}</p>
         ${r.warnings?.length ? `<div class="warns">${r.warnings.map((w) => `<div class="warn"><i>!</i><span>${esc(w)}</span></div>`).join('')}</div>` : ''}
         ${perfHtml}
@@ -411,7 +425,7 @@
               <div class="alt">
                 <span class="alt-rank">${i + 2}</span>
                 <div class="alt-body"><p class="alt-name">${esc(a.card_name)}</p><p class="alt-note">${esc(a.note)}</p></div>
-                <span class="alt-amt ${a.reward ? '' : 'zero'}">${a.reward ? `${rewardText(a)}` : '0원'}</span>
+                <span class="alt-amt ${a.reward ? '' : 'zero'}">${a.reward ? `${esc(rewardText(a))}${cashEquivText(a) ? `<small class="alt-cash">${esc(cashEquivText(a))}</small>` : ''}` : '0원'}</span>
               </div>`).join('')}
           </details>` : ''}
         <button class="m-btn dark" id="btnPay">이 카드로 결제하기 <small>(알림 시뮬레이션)</small></button>
@@ -523,7 +537,7 @@
         <p class="dc-label">FINAL OUTPUT · RecommendationReport</p>
         <div class="dc-main">
           <span class="dc-card"><span class="sc-art" style="${cardVars(r.best_card_color)};width:34px;height:22px"></span>${esc(r.best_card_name)}</span>
-          <span class="dc-amt">${rewardText(r)}</span>
+          <span class="dc-amt">${esc(rewardWithCash(r))}</span>
         </div>
         <p class="dc-reason">${esc(r.reason)}</p>
       </div>`;
@@ -536,14 +550,14 @@
           <div class="rag-head">
             <span class="rag-card">${esc(s.card_name)}</span>
             ${s.pdf_id
-              ? `<a class="rag-page rag-pdf-link" href="/api/pdfs/${encodeURIComponent(s.pdf_id)}/file#page=${encodeURIComponent(s.page)}" target="_blank" rel="noopener" title="약관 PDF 원문 p.${esc(s.page)} 바로 열기">p.${esc(s.page)} ↗</a>`
-              : `<span class="rag-page">p.${esc(s.page)}</span>`}
+          ? `<a class="rag-page rag-pdf-link" href="/api/pdfs/${encodeURIComponent(s.pdf_id)}/file#page=${encodeURIComponent(s.page)}" target="_blank" rel="noopener" title="약관 PDF 원문 p.${esc(s.page)} 바로 열기">p.${esc(s.page)} ↗</a>`
+          : `<span class="rag-page">p.${esc(s.page)}</span>`}
             ${s.card_name === r.best_card_name && i === r.rag_sources.findIndex((x) => x.card_name === r.best_card_name) ? '<span class="rag-best">추천 근거</span>' : ''}
-            ${s.discount_rate != null ? `<span class="rag-score">혜택률 ${s.discount_rate}%</span>` : '<span class="rag-score">보충 근거</span>'}
+            ${s.discount_rate != null ? `<span class="rag-score" title="현금 환산 기준 실질 혜택률">환산 혜택률 ${s.discount_rate}%</span>` : '<span class="rag-score">보충 근거</span>'}
           </div>
           ${s.summary
-            ? `<p class="rag-text">${esc(s.summary)}</p>`
-            : `<p class="rag-text">${highlightSnippet(s)}</p>${s.application ? `<p class="rag-text"><b>적용 결과</b> · ${esc(s.application)}</p>` : ''}`}
+          ? `<p class="rag-text">${esc(s.summary)}</p>`
+          : `<p class="rag-text">${highlightSnippet(s)}</p>${s.application ? `<p class="rag-text"><b>적용 결과</b> · ${esc(s.application)}</p>` : ''}`}
         </div>`).join('')
       : '<div class="empty" style="padding:30px 10px"><p>관련 약관 원문을 찾지 못해 저장된 카드 규칙으로 계산했습니다.</p></div>';
   }
@@ -698,10 +712,10 @@
       <div class="section-head"><h3>카드별 연회비 본전(혜택률) 진단</h3><span class="src-tag">card_diagnostics</span></div>
       <div class="diag-grid">
         ${r.card_diagnostics.map((d, i) => {
-          const [cls] = STATUS_STYLE[d.status] || ['blue', '#3B82F6'];
-          const recovery = d.annual_fee ? Math.round(((d.benefit * 12) / d.annual_fee) * 100) : 0;
-          const rc = (!d.annual_fee || recovery >= 100) ? '#22C55E' : (recovery >= 50 ? '#F5B03D' : '#F25A6A');
-          return `
+      const [cls] = STATUS_STYLE[d.status] || ['blue', '#3B82F6'];
+      const recovery = d.annual_fee ? Math.round(((d.benefit * 12) / d.annual_fee) * 100) : 0;
+      const rc = (!d.annual_fee || recovery >= 100) ? '#22C55E' : (recovery >= 50 ? '#F5B03D' : '#F25A6A');
+      return `
           <div class="diag" style="animation-delay:${i * 90}ms">
             <div class="diag-head">
               <span class="diag-name"><span class="sc-art" style="${cardVars(colorOf(d.card_name))}"></span>${esc(d.card_name)}</span>
@@ -719,7 +733,7 @@
             </div>
             <p class="diag-comment">${esc(d.comment)}</p>
           </div>`;
-        }).join('')}
+    }).join('')}
       </div>
 
       <div class="section-head"><h3>놓친 혜택 Top 3</h3><span class="src-tag">missed_cases</span></div>

@@ -185,6 +185,7 @@ b { font-weight: 700; }
 .rb-rate { font-size: 14px; font-weight: 800; color: #3182F6; background: #E8F3FF; padding: 4px 9px; border-radius: 8px; transform: translateY(-4px); }
 .rb-amount.none { font-size: 22px; color: #4E5968; }
 .rb-rate.perf { color: #0D9F6E; background: #E3F7EF; }
+.rb-cash { margin: -4px 0 10px; font-size: 12.5px; font-weight: 600; color: #6B7684; }
 .rec-reason { font-size: 13.5px; line-height: 1.55; color: #4E5968; font-weight: 500; }
 
 .warns { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
@@ -209,7 +210,8 @@ b { font-weight: 700; }
 .alt-body { flex: 1; min-width: 0; }
 .alt-name { font-size: 13.5px; font-weight: 700; }
 .alt-note { font-size: 11.5px; color: #8B95A1; font-weight: 500; margin-top: 1px; }
-.alt-amt { font-size: 14px; font-weight: 800; color: #333D4B; white-space: nowrap; }
+.alt-amt { font-size: 14px; font-weight: 800; color: #333D4B; white-space: nowrap; display: flex; flex-direction: column; align-items: flex-end; }
+.alt-cash { font-size: 11px; font-weight: 500; color: #6B7684; margin-top: 2px; }
 .alt-amt.zero { color: #B0B8C1; }
 
 .loading-card { margin-top: 12px; background: #fff; border-radius: 22px; padding: 22px 18px; text-align: center; animation: fadeUp .4s var(--ease); }

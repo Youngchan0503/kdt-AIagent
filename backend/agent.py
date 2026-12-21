@@ -106,10 +106,55 @@ def calculate_benefit(
     }
 
 
+def _read_full_pdf_page(pdf_id: str, filename: str, page: int) -> str:
+    """Read full clean text of a single PDF page from Chroma chunks (pdftotext/Vision-cleaned), falling back to PDF."""
+    if pdf_id and page > 0:
+        try:
+            rows = rag._get_vectorstore().get(
+                where={"$and": [{"pdf_id": pdf_id}, {"page": page}]},
+                include=["metadatas", "documents"],
+            )
+            metas = rows.get("metadatas") or []
+            docs = rows.get("documents") or []
+            ids = rows.get("ids") or []
+            # Sort by chunk index so page reads in original top-to-bottom order
+            def _chunk_idx(cid: str) -> int:
+                tail = cid.rsplit("_", 1)[-1]
+                return int(tail) if tail.isdigit() else 0
+            ordered = sorted(zip(ids, metas, docs), key=lambda x: _chunk_idx(str(x[0])))
+            parts = [str((m or {}).get("raw_text") or d or "").strip() for _id, m, d in ordered if (m or d)]
+            joined = "\n".join(p for p in parts if p)
+            if joined and rag._korean_ratio(joined) >= 0.05:
+                return joined
+        except Exception:
+            pass
+    if not filename or page <= 0:
+        return ""
+    path = rag.PDF_DIR / filename
+    try:
+        modified = path.stat().st_mtime_ns
+        txt = rag._normalize_page(rag._page_text(filename, page, modified))
+        return txt if rag._korean_ratio(txt) >= 0.05 else ""
+    except OSError:
+        return ""
+
+
 @tool
 def lookup_card_clause(pdf_id: str, query: str) -> List[dict]:
-    """특정 카드 PDF(pdf_id)에서 1회 이용금액 한도, 월 한도, 제외 조건 등 추가 약관 원문을 검색합니다."""
-    return rag.search_terms(query=query, ordered_pdf_ids=[pdf_id], merchant=query, category="", k=2)
+    """특정 카드 PDF(pdf_id)에서 1회 이용금액 한도, 월 한도, 제외 조건 등 추가 약관 원문(해당 페이지 전체)을 검색합니다."""
+    hits = rag.search_terms(query=query, ordered_pdf_ids=[pdf_id], merchant=query, category="", k=2)
+    pdf_rec = db.get_pdf_by_id(pdf_id)
+    fname = pdf_rec["filename"] if pdf_rec else ""
+    out = []
+    seen_pages = set()
+    for h in hits:
+        pg = h["page"]
+        if pg in seen_pages:
+            continue
+        seen_pages.add(pg)
+        full_pg = _read_full_pdf_page(pdf_id, fname, pg)
+        out.append({"page": pg, "text": full_pg[:3200] if full_pg else h["snippet"]})
+    return out
 
 
 # 0. 실제 PDF 약관 → 카드 프로필 + 할인 규칙 자동 추출
@@ -288,7 +333,18 @@ def _refine_generic_cards_with_agent(
         if found:
             scored = rag._score_sources(found, merchant, category, amount)
             prefetched_hits[c["name"]] = scored[0]
-        clause_text = "\n".join(f"  - [p.{f['page']}] {f['snippet']}" for f in found) or "  - (검색된 원문 없음)"
+        # Pass the FULL text of the matched PDF page(s) so '※ 최대 OO만원', monthly cap tables, and footnotes are NEVER truncated!
+        fname = c.get("filename") or ""
+        page_blocks = []
+        seen_pgs = set()
+        for f in found:
+            pg = f["page"]
+            if pg in seen_pgs:
+                continue
+            seen_pgs.add(pg)
+            full_pg = _read_full_pdf_page(pid, fname, pg)
+            page_blocks.append(f"  - [p.{pg} 전체 원문]\n    {(full_pg[:3200] if full_pg else f['snippet'])}")
+        clause_text = "\n".join(page_blocks) or "  - (검색된 원문 없음)"
         max_disc = int(c.get("max_discount") or 0)
         rem_cap = max(0, max_disc - int(c.get("used_discount") or 0)) if max_disc > 0 else None
         ratio = float((c.get("rules") or {}).get("point_to_won_ratio") or 1.0)
@@ -443,7 +499,7 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
     for hit in hits:
         option = decisions.pop(hit["card_name"], None)
         option_by_hit.append(option)
-        hit["discount_rate"] = round(100 * option["reward"] / amount, 2) if option else None
+        hit["discount_rate"] = round(100 * option["discount"] / amount, 2) if option else None
         if option and not option["reward"]:
             status = "실적 인정" if option["counted"] else "실적 제외"
             hit["application"] = f"{option['note']} · 혜택 0원"
@@ -562,7 +618,7 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
         best_card_id=card["id"], best_card_name=card["name"], best_card_color=card["color"],
         best_card_image_url=card.get("image_url") or None,
         reward=best["reward"], reward_unit=best["reward_unit"], expected_discount=best["discount"],
-        discount_rate=round(100 * best["reward"] / amount, 2), reason=reason,
+        discount_rate=round(100 * best["discount"] / amount, 2), reason=reason,
         warnings=warnings, is_performance_counted=best["counted"],
         remaining_target_after_payment=best["remaining"], spending_before=card["current_spending"],
         period="이번 주 평일" if card["kind"] == "weekly" else "이번 달",
