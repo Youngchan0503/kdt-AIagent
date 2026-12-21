@@ -23,7 +23,6 @@ from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from backend.config import PDF_DIR, CHROMA_DIR, OPENAI_API_KEY, OPENAI_CHAT_MODEL, OPENAI_EMBED_MODEL
-from backend import evidence
 from backend.rules import CATEGORY_KEYWORDS
 
 COLLECTION_NAME = "card_terms"
@@ -208,16 +207,14 @@ def _load_with_vision_llm(file_path: Path) -> List[Document]:
 
 def load_pdf_documents(file_path: Path) -> Tuple[List[Document], str]:
     """
-    Fast text-first PDF loader (PyPDFLoader + pdftotext fallback).
-    Automatically escalates to Multimodal Vision LLM (pdftoppm + ChatOpenAI Vision)
-    only when text extraction yields too little or garbled Korean text (e.g. scanned/image PDFs).
+    Vision-first PDF loader (pdftoppm + ChatOpenAI Vision -> Markdown) to preserve
+    complex table structures, merged cells, and footnotes accurately.
+    Automatically falls back to text extraction (PyPDFLoader + pdftotext) when
+    OPENAI_API_KEY / pdftoppm is unavailable or Vision parsing fails.
     """
-    raw_docs = _load_text_fallback(file_path)
-    text_joined = "\n".join((d.page_content or "").strip() for d in raw_docs).strip()
-    if len(text_joined) < 100 or _korean_ratio(text_joined) < 0.05:
-        vision_docs = _load_with_vision_llm(file_path)
-        if vision_docs:
-            raw_docs = vision_docs
+    raw_docs = _load_with_vision_llm(file_path)
+    if not raw_docs:
+        raw_docs = _load_text_fallback(file_path)
 
     combined_parts: List[str] = []
     for d in raw_docs:
@@ -566,38 +563,6 @@ def _score_sources(sources, merchant, category, amount):
     for source, score in zip(sources, scores):
         source.update(similarity=max(0.0, min(1.0, score)), similarity_method=method)
     return sources
-
-
-def policy_sources(clauses, merchant, category):
-    """Read the winning rule first. Keep each excerpt on its own PDF page."""
-    if not clauses:
-        return []
-    sources = []
-    for clause in clauses:
-        pid, filename = clause["pdf_id"], clause["filename"]
-        path = PDF_DIR / filename
-        try:
-            modified = path.stat().st_mtime_ns
-        except OSError:
-            continue
-        try:
-            rows = _get_vectorstore().get(where={"pdf_id": pid}, include=["metadatas", "documents"])
-            chunks = [(_normalize_page(meta.get("raw_text") or doc), meta.get("page"))
-                      for meta, doc in zip(rows["metadatas"], rows["documents"]) if meta and doc]
-        except Exception:
-            chunks = []
-        for page, parts in evidence.passages(clause, merchant, category):
-            texts = [text for text, number in chunks if number == page]
-            def full_page():
-                return _normalize_page(_page_text(filename, page, modified))
-            snippet, marks = _quote(parts, texts, full_page)
-            if not snippet or not marks:
-                continue
-            sources.append(dict(pdf_id=pid, card_name=clause["card_name"], page=page,
-                                snippet=snippet, highlight_ranges=marks))
-            if len(sources) == 3:
-                return _score_sources(sources, merchant, category, clause["amount"])
-    return _score_sources(sources, merchant, category, clauses[0]["amount"])
 
 
 def search_terms(

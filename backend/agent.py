@@ -28,12 +28,6 @@ def _get_llm(timeout: float = 12.0) -> Optional[ChatOpenAI]:
 
 
 @tool
-def search_card_terms(clauses: List[dict], merchant: str, category: str) -> List[dict]:
-    """적용한 규칙의 문서·쪽·조항과 일치하는 원문만 Chroma와 로컬 PDF에서 가져옵니다."""
-    return rag.policy_sources(clauses, merchant, category)
-
-
-@tool
 def get_card_status(month: str = REPORT_MONTH) -> dict:
     """SQLite의 월간 승인 내역과 해당 약관으로 실적 및 한도를 계산합니다."""
     return {"cards": db.get_cards_with_aggregates(month)}
@@ -300,7 +294,7 @@ _CALC_AGENT_SYSTEM_PROMPT = (
 )
 
 
-def _refine_generic_cards_with_agent(
+def _evaluate_cards_with_agent(
     llm: ChatOpenAI,
     options: List[dict],
     merchant: str,
@@ -310,17 +304,17 @@ def _refine_generic_cards_with_agent(
 ) -> Tuple[List[dict], Dict[str, dict], int]:
     """
     Use LangChain `create_agent` with `calculate_benefit` & `lookup_card_clause` tools
-    to refine generic/newly-uploaded PDF cards so non-standard clauses (e.g. '1회 최대 5만원')
-    are accurately computed and ranked.
+    to evaluate ALL wallet cards that have an ingested PDF (`pdf_id`) directly against
+    their Chroma Markdown terms (rates, per-tx caps, monthly caps, exclusions).
     Returns (re-sorted options, pre-fetched rag hit by card_name, tool_call_count).
     """
-    generic_opts = [e for e in options if not e["card"]["kind"] and e["card"].get("pdf_id")]
-    if not generic_opts:
+    target_opts = [e for e in options if e["card"].get("pdf_id")]
+    if not target_opts:
         return options, {}, 0
 
     prefetched_hits: Dict[str, dict] = {}
     card_blocks = []
-    for e in generic_opts:
+    for e in target_opts:
         c = e["card"]
         pid = c["pdf_id"]
         found = rag.search_terms(
@@ -347,34 +341,45 @@ def _refine_generic_cards_with_agent(
         clause_text = "\n".join(page_blocks) or "  - (검색된 원문 없음)"
         max_disc = int(c.get("max_discount") or 0)
         rem_cap = max(0, max_disc - int(c.get("used_discount") or 0)) if max_disc > 0 else None
-        ratio = float((c.get("rules") or {}).get("point_to_won_ratio") or 1.0)
+        rules_meta = c.get("rules") or {}
+        ratio = float(rules_meta.get("point_to_won_ratio") or 1.0)
+        if e["reward_unit"] == "M포인트" and ratio == 1.0:
+            ratio = 0.6667
+        spending_basis = rules_meta.get("spending_basis") or "전월"
+        prior_val = c.get("prior")
+        prior_line = f" (전월 실적: {int(prior_val):,}원)" if prior_val is not None else ""
         card_blocks.append(
             f"- 카드명: {c['name']} (pdf_id={pid})\n"
             f"  혜택 단위: {e['reward_unit']} (원화 환산비율={ratio})\n"
-            f"  실적 현황: 결제 전 {c['current_spending']:,}원 / 목표 {c['target_spending']:,}원\n"
+            f"  실적 현황 ({spending_basis} 기준): 결제 전 {c['current_spending']:,}원 / 목표 {c['target_spending']:,}원{prior_line}\n"
             f"  잔여 월 통합 한도: {f'{rem_cap:,}원' if rem_cap is not None else '제한 없음 또는 약관 기준'}\n"
-            f"  1차 규칙 추정: reward={e['reward']}, expected_discount={e['discount']}, note={e['note']}\n"
             f"  검색된 약관 원문:\n{clause_text}"
         )
 
     user_msg = (
         f"결제 요청: 가맹점 '{merchant}' (업종: {category}), 결제 금액 {amount:,}원\n"
-        f"아래 {len(generic_opts)}개 카드의 약관 원문을 읽고 1회 이용금액 한도·건당 한도·제외 조건을 확인한 뒤, "
+        f"아래 {len(target_opts)}개 카드의 약관 원문을 읽고 1회 이용금액 한도·건당 한도·실적 조건·제외 조건을 확인한 뒤, "
         "`calculate_benefit` 도구를 호출해 각 카드의 최종 혜택과 요약을 산출하세요.\n\n"
         + "\n\n".join(card_blocks)
     )
 
     tool_calls = 0
     try:
+        agent_llm = ChatOpenAI(
+            model=OPENAI_CHAT_MODEL,
+            temperature=0.0,
+            timeout=30.0,
+            max_retries=1,
+        )
         agent_graph = create_agent(
-            model=llm,
+            model=agent_llm,
             tools=[calculate_benefit, lookup_card_clause],
             system_prompt=_CALC_AGENT_SYSTEM_PROMPT,
             response_format=AgentEvaluationResult,
         )
         res = agent_graph.invoke(
             {"messages": [{"role": "user", "content": user_msg}]},
-            config={"recursion_limit": 12},
+            config={"recursion_limit": 20},
         )
         for msg in res.get("messages") or []:
             tc = getattr(msg, "tool_calls", None)
@@ -429,69 +434,39 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
     prefetched_hits: Dict[str, dict] = {}
     agent_tool_calls = 0
     if llm is not None:
-        options, prefetched_hits, agent_tool_calls = _refine_generic_cards_with_agent(
+        options, prefetched_hits, agent_tool_calls = _evaluate_cards_with_agent(
             llm, options, merchant, category, amount, preference
         )
 
     best = options[0]
     card = best["card"]
-    # The retrieval tool receives the actual pricing decision, including tier
-    # and cap state. Never infer the applied rate from nearby numbers in a PDF.
-    clauses = []
-    generic_cards_to_search = []
-    # Show specific exclusions before generic minimum-spend conditions.
-    generic = {"50만원미만시적립제외", "전월실적40만원", "지난달", "평일이용실적", "페이북결제"}
-    comparisons = sorted(options[1:], key=lambda e: (not e["reward"], e["anchor"] in generic))
-    for e in [best, *comparisons]:
-        product = e["card"]
-        if not product["kind"]:
-            if product.get("pdf_id") and (e is best or e["reward"] > 0 or not best["reward"]):
-                generic_cards_to_search.append(e)
-            continue
-        if not e["anchor"]:
-            continue
-        if e is not best and not e["reward"]:
-            if best["reward"] or e.get("unmatched") or e["anchor"] in ("페이북결제", "평일이용실적"):
-                continue
-            if e["anchor"] == "쿠팡이츠" and "쿠팡" not in merchant:
-                continue
-        fields = ("anchor", "page", "reward", "amount", "bucket", "tier", "bp", "bonus",
-                  "base_anchor", "cap_left", "unmatched")
-        clauses.append({k: e[k] for k in fields if k in e} | dict(
-            pdf_id=product["pdf_id"], filename=product["filename"],
-            card_name=product["name"], kind=product["kind"], winner=e is best))
-    hits = search_card_terms.invoke(dict(clauses=clauses, merchant=merchant, category=category)) if clauses else []
 
-    # Fallback RAG search for newly-uploaded/generic PDF cards (kind == "") so the winning card always has its own source!
-    if generic_cards_to_search:
-        existing_names = {h["card_name"] for h in hits}
-        generic_hits = []
-        for ge in generic_cards_to_search:
-            gcard = ge["card"]
-            if gcard["name"] in existing_names:
-                continue
-            hit_item = prefetched_hits.get(gcard["name"])
-            if hit_item is None:
-                found = rag.search_terms(
-                    query=f"{merchant} {category} 할인 적립 혜택 실적 제외",
-                    ordered_pdf_ids=[gcard["pdf_id"]],
-                    merchant=merchant,
-                    category=category,
-                    k=1,
-                )
-                if found:
-                    hit_item = rag._score_sources(found, merchant, category, amount)[0]
-            if hit_item:
-                if ge is best:
-                    generic_hits.insert(0, hit_item)
-                else:
-                    generic_hits.append(hit_item)
-                existing_names.add(gcard["name"])
-        if generic_hits:
-            if generic_hits[0]["card_name"] == card["name"]:
-                hits = (generic_hits[:1] + hits + generic_hits[1:])[:3]
-            else:
-                hits = (hits + generic_hits)[:3]
+    # Unified Chroma RAG source retrieval for all wallet cards (winner first, up to 3 sources)
+    hits: List[dict] = []
+    seen_names = set()
+    for e in [best, *options[1:]]:
+        c_item = e["card"]
+        if not c_item.get("pdf_id") or c_item["name"] in seen_names:
+            continue
+        if e is not best and not e["reward"] and best["reward"]:
+            continue
+        hit_item = prefetched_hits.get(c_item["name"])
+        if hit_item is None:
+            found = rag.search_terms(
+                query=f"{merchant} {category} 할인 적립 혜택 실적 제외",
+                ordered_pdf_ids=[c_item["pdf_id"]],
+                merchant=merchant,
+                category=category,
+                k=1,
+            )
+            if found:
+                hit_item = rag._score_sources(found, merchant, category, amount)[0]
+        if hit_item:
+            hits.append(hit_item)
+            seen_names.add(c_item["name"])
+        if len(hits) >= 3:
+            break
+
     # Distinguish a quoted rule from the decision based on wallet history.
     all_decisions = {e["card"]["name"]: e for e in options}
     decisions = dict(all_decisions)
@@ -522,9 +497,7 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
                     rem_sp = int(opt.get("remaining") or 0)
                     rate_val = hit["discount_rate"]
                     after_sp = cur_sp + amount if opt["counted"] else cur_sp
-                    if c_opt.get("kind") == "weekly":
-                        spend_status = f"이번 주 평일 실적={rules.won(cur_sp)} (주말 캐시백 기준: 5만·10만·20만원)"
-                    elif tgt_sp > 0:
+                    if tgt_sp > 0:
                         spend_status = (
                             f"결제 전 실적={rules.won(cur_sp)} / 목표 {rules.won(tgt_sp)}, "
                             f"결제 후 실적={rules.won(after_sp)} (목표까지 남은 금액 {rules.won(rem_sp)})"
@@ -588,30 +561,14 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
         pref_lbl = "할인·캐시백 우선" if preference == "discount" else "포인트 적립 우선"
         alt_lbl = "적립형" if best.get("benefit_group") == "point" else "할인·캐시백형"
         warnings.append(f"선택하신 '{pref_lbl}' 카드 중 혜택 대상이 없어, 혜택이 있는 {alt_lbl} 카드를 추천했습니다.")
-    if best.get("conditional"):
-        warnings.append(
-            f"당월 실적 조건부 예상 혜택 · 현재 {card['current_spending']:,}원 (결제 후 {card['current_spending'] + amount:,}원)으로, "
-            f"이번 달 말까지 {best['remaining']:,}원 추가 이용 시 적립이 확정됩니다 (50만원 미만 시 적립 제외)."
-        )
-    if best["bonus"]:
-        warnings.append("이번 달 이용액 100만원 달성으로 별도 보너스 1만 M포인트가 예상됩니다.")
     if not hits or hits[0]["card_name"] != card["name"]:
         warnings.append("추천 카드의 약관 원문을 확인하지 못했습니다.")
     if not best["reward"]:
         for e in options[1:]:
-            if e["anchor"] == "택시":
-                warnings.append("LOCA 365 · 택시와 고속버스는 할인과 실적에서 제외됩니다.")
-            elif e["anchor"] and (e["card"]["kind"] == "m" or any(
-                    word in e["note"] for word in ("소진", "미달", "미만", "사용 완료"))):
+            if any(word in e["note"] for word in ("소진", "미달", "미만", "제외")):
                 warnings.append(f"{e['card']['name']} · {e['note']}")
-    assumed = [f"{'BC' if c['kind']=='bc' else 'LOCA'} {benefits.DEMO_PRIOR[c['kind']]//10000}만원"
-               for c in cards if c["kind"] in benefits.DEMO_PRIOR and c.get("prior") is None]
-    if assumed:
-        warnings.append("시연 전월 실적 가정 · " + " / ".join(assumed))
-    if any(e["card"]["kind"] == "m" and e["bonus"] for e in options[1:]):
-        warnings.append("M BOOST 이용 시 월 100만원 보너스 1만M 예상 · 건별 순위와 별도")
-    if any(not c["kind"] and not rules.normalize_rules_list(c.get("rules") or {}) for c in cards):
-        warnings.append("약관 원본을 확인할 수 없는 카드는 혜택 계산에서 제외됩니다.")
+    if any(not rules.normalize_rules_list(c.get("rules") or {}) for c in cards):
+        warnings.append("약관 규칙이 추출되지 않은 카드는 기본 혜택 계산에서 제외될 수 있습니다.")
     pref_tag = {"discount": " · 할인·캐시백 우선", "point": " · 포인트 적립 우선"}.get(preference, "")
     return RecommendResponse(
         preference=preference,
@@ -621,7 +578,7 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
         discount_rate=round(100 * best["discount"] / amount, 2), reason=reason,
         warnings=warnings, is_performance_counted=best["counted"],
         remaining_target_after_payment=best["remaining"], spending_before=card["current_spending"],
-        period="이번 주 평일" if card["kind"] == "weekly" else "이번 달",
+        period="이번 달",
         merchant=merchant, payment_timestamp=stamp,
         alternatives=[AlternativeCard(card_name=e["card"]["name"], expected_discount=e["discount"],
                                       reward=e["reward"], reward_unit=e["reward_unit"], note=e["note"])
@@ -658,109 +615,64 @@ def notify_payment_agent(raw_alert_text: str) -> NotifyResponse:
 
 
 def strategy_tip(cards, cases):
-    """Let the model select a verified tip without generating new terms or figures."""
-    tips = {
-        "loca": "LOCA 365는 배달앱 공식 결제와 통신요금 자동납부 등 항목별 조건과 한도를 따로 확인하세요.",
-        "bc": "페이북카드의 종합몰·패션몰·생활몰은 각각의 한도와 통합 한도를 함께 확인하세요.",
-        "m": "M BOOST는 당월 이용액에 따라 기본 적립률이 바뀌고, 5% 적립 한도는 기본 적립과 별도로 관리됩니다.",
-        "weekly": "Weekly는 같은 주 월요일부터 금요일까지의 실적으로 토·일요일 캐시백 비율을 정합니다.",
-    }
-    available = [c for c in cards if c["kind"] in tips]
-    if not available:
-        top_c = max(cards, key=lambda c: c.get("total_spent", 0), default=None)
-        if not top_c:
-            return ""
-        main_b = ", ".join((top_c.get("main_benefits") or [])[:2]) or "주요 업종 혜택"
-        return f"{top_c['name']}의 {main_b} 조건과 월간 실적 기준({rules.won(top_c.get('target_spending', 0))})을 함께 확인하세요."
-    # Offline default is the card with the largest feasible missed opportunity.
-    choice = next((c for c in available if cases and c["name"] == cases[0]["better_card"]), available[0])
+    """Select the most relevant card tip dynamically from wallet cards and missed opportunities."""
+    if not cards:
+        return ""
+
+    def _tip_text(c: dict) -> str:
+        main_b = ", ".join((c.get("main_benefits") or [])[:2]) or "주요 업종 혜택"
+        tgt = int(c.get("target_spending") or 0)
+        if tgt > 0:
+            return f"{c['name']}의 {main_b} 조건과 실적 기준({rules.won(tgt)})을 함께 확인하세요."
+        return f"{c['name']}의 {main_b} 조건과 월간 한도를 함께 확인하세요."
+
+    choice = next((c for c in cards if cases and c["name"] == cases[0]["better_card"]), None)
+    if choice is None:
+        choice = max(cards, key=lambda c: c.get("total_spent", 0))
+
     llm = _get_llm()
-    if llm is not None and len(available) > 1:
-        prompt = "다음 약관 안내 중 시연 월간 리포트에서 가장 유용한 문구 번호를 고르세요.\n"
-        prompt += "\n".join(f"{i}. {tips[c['kind']]} 사용액 {c['total_spent']}원, 추가 혜택 추정 "
-                            f"{sum(v['missed_amount'] for v in cases if v['better_card']==c['name'])}원"
-                            for i, c in enumerate(available))
+    if llm is not None and len(cards) > 1:
+        prompt = "다음 보유 카드별 약관 안내 중 이번 달 리포트에서 가장 유용한 문구 번호를 고르세요.\n"
+        prompt += "\n".join(
+            f"{i}. {_tip_text(c)} (사용액 {c['total_spent']}원, 추가 혜택 추정 "
+            f"{sum(v['missed_amount'] for v in cases if v['better_card'] == c['name'])}원)"
+            for i, c in enumerate(cards)
+        )
         try:
             index = llm.with_structured_output(StrategyChoice).invoke(prompt).card_index
-            if 0 <= index < len(available):
-                choice = available[index]
+            if 0 <= index < len(cards):
+                choice = cards[index]
         except Exception:
             pass
-    return tips[choice["kind"]]
+    return _tip_text(choice)
 
 
 def _simulate_card_monthly_benefit(pdf_rec: dict, transactions: List[dict]) -> Tuple[int, int, List[str]]:
-    """Simulate monthly benefit for an unowned candidate PDF card over actual transactions."""
-    kind = benefits.edition(pdf_rec.get("filename"))
-    if kind:
-        sim_card = {
-            "id": pdf_rec["id"],
-            "name": pdf_rec["card_name"],
-            "kind": kind,
-            "prior": None,
-            "target_spending": int(pdf_rec.get("target_spending") or 0),
-            "max_discount": int(pdf_rec.get("max_discount") or 0),
-            "main_benefits": pdf_rec.get("extracted_tags") or [],
-            "rules": pdf_rec.get("rules_obj") or {},
-        }
-        settled = benefits.settle(sim_card, transactions)
-        total_sim = int(settled["used_discount"])
-        total_extra = sum(
-            max(0, int(st["discount"]) - int(orig.get("discount", 0)))
-            for st, orig in zip(
-                settled["transactions"],
-                sorted(transactions, key=lambda t: t["timestamp"]),
-            )
+    """Simulate monthly benefit for any unowned candidate PDF card uniformly via benefits.settle."""
+    sim_card = {
+        "id": pdf_rec["id"],
+        "name": pdf_rec["card_name"],
+        "kind": "",
+        "prior": None,
+        "target_spending": int(pdf_rec.get("target_spending") or 0),
+        "max_discount": int(pdf_rec.get("max_discount") or 0),
+        "main_benefits": pdf_rec.get("extracted_tags") or [],
+        "rules": pdf_rec.get("rules_obj") or {},
+    }
+    settled = benefits.settle(sim_card, transactions)
+    total_sim = int(settled["used_discount"])
+    total_extra = sum(
+        max(0, int(st["discount"]) - int(orig.get("discount", 0)))
+        for st, orig in zip(
+            settled["transactions"],
+            sorted(transactions, key=lambda t: t["timestamp"]),
         )
-        matched_cats = list(dict.fromkeys(
+    )
+    matched_cats = list(
+        dict.fromkeys(
             st["category"] for st in settled["transactions"] if int(st["discount"]) > 0
-        ))
-        return total_sim, total_extra, matched_cats
-
-    rules_obj = pdf_rec.get("rules_obj") or {}
-    max_discount = int(pdf_rec.get("max_discount") or 0)
-    remaining_total = max_discount if max_discount > 0 else 10**9
-    cat_used: dict = {}
-    total_sim = 0
-    total_extra = 0
-    matched_cats: List[str] = []
-
-    for tx in transactions:
-        cat = tx["category"]
-        merchant = tx["merchant"]
-        amount = int(tx["amount"])
-        cur_disc = int(tx.get("discount") or 0)
-
-        rule = rules.find_best_rule(rules_obj, merchant, cat)
-        if not rule:
-            continue
-        only_list = rule.get("only") or []
-        if only_list and not any(m.lower() in merchant.lower() for m in only_list):
-            continue
-        min_amt = int(rule.get("min") or 0)
-        if min_amt > 0 and amount < min_amt:
-            continue
-        rate = float(rule.get("rate") or 0.0)
-        if rate <= 0:
-            continue
-
-        raw_disc = int(amount * rate / 100.0)
-        cat_cap = rule.get("cap")
-        if cat_cap is not None and int(cat_cap) > 0:
-            rem_cat = max(0, int(cat_cap) - cat_used.get(cat, 0))
-            raw_disc = min(raw_disc, rem_cat)
-        applied = min(raw_disc, remaining_total)
-        if applied <= 0:
-            continue
-
-        cat_used[cat] = cat_used.get(cat, 0) + applied
-        remaining_total -= applied
-        total_sim += applied
-        if applied > cur_disc:
-            total_extra += applied - cur_disc
-        if cat not in matched_cats:
-            matched_cats.append(cat)
-
+        )
+    )
     return total_sim, total_extra, matched_cats
 
 
@@ -868,7 +780,7 @@ def monthly_report_agent() -> MonthlyReportResponse:
     strategy_summary = default_strategy
     if total_spent:
         strategy_summary += " " + strategy_tip(cards, top_missed)
-        if any(c["kind"] == "m" for c in cards):
+        if any(c.get("reward_unit") == "M포인트" for c in cards):
             strategy_summary += " M포인트는 H-Coin 교환 기준으로 환산합니다."
 
     bm_rec = _recommend_new_card_two_stage(cards, transactions)

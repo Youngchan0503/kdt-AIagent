@@ -225,12 +225,6 @@ def diagnose_cards(cards: List[dict]) -> List[dict]:
             status = "실적 주의"
             comment = f"전월 실적 {round(c['target_spending'] / 10000)}만원까지 {won(gap)} 부족합니다."
 
-        if c.get("kind") == "weekly":
-            status = "실적 주의" if gap else "본전 달성"
-            comment = f"이번 주 평일 실적 {won(c['current_spending'])} · 주말 캐시백 기준은 5만·10만·20만원입니다."
-        elif c.get("kind") == "m" and gap:
-            status = "실적 주의"
-            comment = f"기본 적립 기준까지 {won(gap)} 남았습니다. M포인트는 H-Coin 교환 기준으로 계산합니다."
         diagnostics.append(
             {
                 "card_name": c["name"],

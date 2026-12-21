@@ -131,10 +131,16 @@ def seed_virtual_user_demo() -> None:
         if not pdfs:
             return
 
-        # 시연용 기본 지갑 카드 4장: pdf_2(LOCA 365), pdf_5(현대카드 M BOOST), pdf_8(삼성 iD ON), pdf_9(신한카드 처음)
+        # 시연용 기본 지갑 카드 4장 (파일명 기준으로 매칭하여 PDF DB 초기화 후에도 동일하게 구성)
         # (할인형 2 + 적립형 2 구성; 나머지 카드는 [내 카드] 탭 카탈로그에 대기)
-        preferred_order = ("pdf_9", "pdf_2", "pdf_5", "pdf_8")
-        wallet_pdf_ids = [pid for pid in preferred_order if pid in pdfs]
+        preferred_filenames = (
+            ("신한카드 처음.pdf", "일상·소비 적립"),
+            ("LOCA365_상품설명서.pdf", "공과금·배달 할인"),
+            ("현대카드_M_BOOST_가이드북.pdf", "카페·편의점 적립"),
+            ("삼성+iD+ON+카드+이용안내장.pdf", "커피·배달·교통 할인"),
+        )
+        pdf_by_filename = {p["filename"]: p["id"] for p in pdfs.values()}
+        wallet_pdf_ids = [pdf_by_filename[fn] for fn, _ in preferred_filenames if fn in pdf_by_filename]
         if len(wallet_pdf_ids) < 4:
             for pid in pdfs:
                 if pid not in wallet_pdf_ids:
@@ -143,12 +149,7 @@ def seed_virtual_user_demo() -> None:
                     break
 
         pdf_to_card_id: Dict[str, str] = {}
-        card_types = {
-            "pdf_9": "일상·소비 적립",
-            "pdf_2": "공과금·배달 할인",
-            "pdf_5": "카페·편의점 적립",
-            "pdf_8": "커피·배달·교통 할인",
-        }
+        card_types = {pdf_by_filename[fn]: ctype for fn, ctype in preferred_filenames if fn in pdf_by_filename}
         for idx, pid in enumerate(wallet_pdf_ids, start=1):
             p = pdfs[pid]
             cid = f"card_{idx}"
@@ -177,10 +178,18 @@ def seed_virtual_user_demo() -> None:
                 ),
             )
 
-        c1 = pdf_to_card_id.get("pdf_9") or pdf_to_card_id.get("pdf_1")
-        c2 = pdf_to_card_id.get("pdf_2")
-        c3 = pdf_to_card_id.get("pdf_5")
-        c4 = pdf_to_card_id.get("pdf_8")
+        c1 = pdf_to_card_id.get(pdf_by_filename.get("신한카드 처음.pdf", "")) or (
+            pdf_to_card_id.get(wallet_pdf_ids[0]) if len(wallet_pdf_ids) > 0 else None
+        )
+        c2 = pdf_to_card_id.get(pdf_by_filename.get("LOCA365_상품설명서.pdf", "")) or (
+            pdf_to_card_id.get(wallet_pdf_ids[1]) if len(wallet_pdf_ids) > 1 else None
+        )
+        c3 = pdf_to_card_id.get(pdf_by_filename.get("현대카드_M_BOOST_가이드북.pdf", "")) or (
+            pdf_to_card_id.get(wallet_pdf_ids[2]) if len(wallet_pdf_ids) > 2 else None
+        )
+        c4 = pdf_to_card_id.get(pdf_by_filename.get("삼성+iD+ON+카드+이용안내장.pdf", "")) or (
+            pdf_to_card_id.get(wallet_pdf_ids[3]) if len(wallet_pdf_ids) > 3 else None
+        )
         if not (c1 and c2 and c3):
             return
 
