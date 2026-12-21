@@ -12,6 +12,7 @@
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const num = (n) => Math.round(n).toLocaleString('ko-KR');
   const won = (n) => `${num(n)}원`;
+  const rewardText = (item) => item.reward ? num(item.reward) + item.reward_unit : '0원';
   const manwon = (n) => (n >= 10000 && n % 10000 === 0 ? `${n / 10000}만 원` : won(n));
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -36,15 +37,15 @@
   ];
   // 카드별 승인 문자 예시. 지갑에 등록된 카드의 것만 화면에 나온다 (match: 카드 이름)
   const ALERT_SAMPLES = [
-    { match: /BC바로|페이북/, issuer: 'BC카드', merchant: '무신사', amount: 50000, time: '14:20', tag: '온라인 쇼핑 4%' },
+    { match: /BC바로|페이북/, issuer: 'BC카드', merchant: '무신사', amount: 50000, time: '14:20', tag: '패션몰 한도 확인' },
     { match: /^LOCA 365$/, issuer: '롯데카드', merchant: '배달의민족', amount: 22000, time: '19:05', tag: '배달앱 10%' },
-    { match: /현대카드 M/, issuer: '현대카드', merchant: '스타벅스', amount: 12000, time: '14:20', tag: '카페 3% 최적' },
+    { match: /현대카드 M/, issuer: '현대카드', merchant: '스타벅스', amount: 12000, time: '14:20', tag: '실적 구간 확인' },
     { match: /현대카드 M/, issuer: '현대카드', merchant: '요기요', amount: 22000, time: '18:30', tag: '놓친 혜택 발생' },
     { match: /taptap O/, issuer: '삼성카드', merchant: '배달의민족', amount: 28000, time: '19:05', tag: '최적 결제' },
     { match: /Mr\.Life/, issuer: '신한카드', merchant: '요기요', amount: 25000, time: '18:30', tag: '놓친 혜택 발생' },
   ];
 
-  const S = { dashboard: null, pdfs: [], rec: null, busy: false, reportShown: false, selectedCard: null };
+  const S = { dashboard: null, pdfs: [], rec: null, busy: false, reportShown: false, selectedCard: null, preference: 'auto' };
 
   // ------------------------------------------------------------------ API 호출 래퍼 (헤더에 엔드포인트 로그 표시)
   async function call(fnName, ...args) {
@@ -139,9 +140,9 @@
     renderWallet();
     renderCatalog();
     renderAlertSamples();
-    const newId =opts.parsed ? d.recent_transactions[0]?.id : null;
+    const newId = opts.transactionId || null;
     if (S.selectedCard) selectCard(S.selectedCard, { newId });
-    else renderTx(d.recent_transactions, newId);
+    else selectCard(null, { newId });
   }
 
   // ------------------------------------------------------------------ 카드 클릭 → 해당 카드 결제 내역
@@ -175,7 +176,7 @@
     $('#txSummary').innerHTML = `
       <span class="ok">실적 인정<b>${won(r.counted_total)}</b></span>
       <span class="ex">실적 제외<b>${won(r.excluded_total)}</b></span>
-      <span class="dc">받은 할인<b>${won(r.discount_total)}</b></span>`;
+      <span class="dc">혜택 환산액<b>${won(r.discount_total)}</b></span>`;
     $('#txAll').hidden = false;
     $('#txSrc').textContent = 'GET /api/cards/{id}/transactions';
     table.classList.remove('filtered'); void table.offsetWidth; table.classList.add('filtered');
@@ -200,13 +201,13 @@
       </div>
       <div class="sc-tags">${(c.main_benefits || []).map((b) => `<span>${esc(b)}</span>`).join('')}</div>
       <div class="meter perf">
-        <div class="meter-head"><span>이번 달 실적</span><span class="m-pct"></span></div>
+        <div class="meter-head"><span>${c.kind === 'weekly' ? '이번 주 평일 실적' : '이번 달 실적'}</span><span class="m-pct"></span></div>
         <p class="meter-val"></p>
         <div class="bar"><div class="bar-fill"></div></div>
         <p class="meter-note"></p>
       </div>
       <div class="meter disc">
-        <div class="meter-head"><span>잔여 할인 한도</span><span class="m-pct"></span></div>
+        <div class="meter-head"><span>${{ m: '5% 적립 잔여 한도', bc: '특별 적립 잔여 한도', weekly: '잔여 캐시백 한도' }[c.kind] || '잔여 할인 한도'}</span><span class="m-pct"></span></div>
         <p class="meter-val"></p>
         <div class="bar"><div class="bar-fill"></div></div>
         <p class="meter-note"></p>
@@ -241,21 +242,23 @@
       }
       const perfPct = c.target_spending > 0 ? Math.min(100, (c.current_spending / c.target_spending) * 100) : 100;
       const gap = Math.max(0, c.target_spending - c.current_spending);
-      const remain = Math.max(0, c.max_discount - c.used_discount);
-      const remainPct = c.max_discount > 0 ? (remain / c.max_discount) * 100 : 100;
+      const remain = Math.max(0, c.max_discount - c.limit_used);
+      const remainPct = c.max_discount > 0 ? (remain / c.max_discount) * 100 : 0;
 
       const perf = el.querySelector('.perf');
       perf.classList.toggle('done', gap === 0);
       perf.querySelector('.m-pct').textContent = `${perfPct.toFixed(0)}%`;
       perf.querySelector('.meter-val').innerHTML = `<b>${num(c.current_spending)}</b> / ${num(c.target_spending)}원`;
-      perf.querySelector('.meter-note').textContent = gap > 0 ? `${manwon(gap)} 더 쓰면 실적 달성` : '이번 달 실적 달성 완료 🎉';
+      perf.querySelector('.meter-note').textContent = gap > 0 ? `${manwon(gap)} 더 쓰면 실적 달성` : (c.kind === 'weekly' ? '주중 최소 실적 달성' : '이번 달 실적 달성 완료 🎉');
 
       const disc = el.querySelector('.disc');
       disc.classList.toggle('empty', remain === 0);
       disc.classList.toggle('low', remain > 0 && remainPct < 30);
       disc.querySelector('.m-pct').textContent = `${remainPct.toFixed(0)}%`;
-      disc.querySelector('.meter-val').innerHTML = `남은 한도 <b>${num(remain)}</b> / ${num(c.max_discount)}원`;
-      disc.querySelector('.meter-note').textContent = remain === 0 ? '이번 달 할인 한도 소진' : remainPct < 30 ? '한도가 얼마 남지 않았어요' : `${won(c.used_discount)} 할인 받음`;
+      disc.querySelector('.meter-val').innerHTML = `남은 한도 <b>${num(remain)}</b> / ${num(c.max_discount)}${c.kind === "m" ? "M" : "원"}`;
+      disc.querySelector('.meter-note').textContent = !c.max_discount ? '적용 한도 없음'
+        : c.kind === 'm' ? (c.bonus_points ? '보너스 1만M 포함 · ' : '기본 적립 별도 · ') + won(c.used_discount) + ' 환산'
+        : remain === 0 ? '이번 달 한도 소진' : remainPct < 30 ? '한도가 얼마 남지 않았어요' : won(c.used_discount) + ' 혜택 예상';
 
       requestAnimationFrame(() => {
         perf.querySelector('.bar-fill').style.width = `${perfPct}%`;
@@ -270,7 +273,8 @@
           deltas.push(parsed.is_performance_counted
             ? `<span class="plus">실적 +${num(parsed.amount)}원</span>`
             : '<span class="gray">실적 제외</span>');
-          if (parsed.applied_discount > 0) deltas.push(`<span class="minus">할인 ${num(parsed.applied_discount)}원</span>`);
+          if (parsed.benefit_change !== parsed.applied_discount) deltas.push('<span class="minus">월 혜택 ' + (parsed.benefit_change >= 0 ? '+' : '') + won(parsed.benefit_change) + '</span>');
+          else if (parsed.reward > 0) deltas.push(`<span class="minus">${rewardText(parsed)}</span>`);
           el.querySelector('.delta').innerHTML = deltas.join('');
         }
         el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -290,7 +294,7 @@
         <td><span class="card-cell"><span class="card-dot" style="background:${shade(colorOf(t.card_name), 25)}"></span>${esc(t.card_name)}</span></td>
         <td>${esc(t.merchant)}<span class="cat">${CATEGORY_ICON[t.category] || ''} ${esc(t.category || '')}</span></td>
         <td class="r">${won(t.amount)}</td>
-        <td class="r">${t.discount > 0 ? `<span class="disc-amt">-${won(t.discount)}</span>` : '<span class="disc-zero">—</span>'}</td>
+        <td class="r">${t.reward > 0 ? `<span class="disc-amt">${rewardText(t)}</span>` : '<span class="disc-zero">—</span>'}</td>
         <td class="c">${t.is_performance_counted ? '<span class="badge yes">인정</span>' : '<span class="badge no">제외</span>'}</td>
       </tr>`).join('');
   }
@@ -300,6 +304,7 @@
     $('#presetChips').innerHTML = PRESETS.map((p, i) => `
       <button class="chip" data-i="${i}">${p.icon} ${esc(p.merchant)} ${num(p.amount)}원${p.tag ? `<span class="chip-tag">${p.tag}</span>` : ''}</button>`).join('');
     $$('#presetChips .chip').forEach((b) => b.addEventListener('click', () => {
+      if (S.busy) return;
       const p = PRESETS[+b.dataset.i];
       $('#inMerchant').value = p.merchant;
       $('#inAmount').value = num(p.amount);
@@ -310,15 +315,30 @@
 
   function shakeEl(el) { el.classList.remove('shake'); void el.offsetWidth; el.classList.add('shake'); }
 
+  function clearRecommendation() {
+    S.rec = null;
+    $('#recResult').innerHTML = '';
+    $('#traceBody').hidden = true;
+    $('#traceEmpty').hidden = false;
+  }
+
+  function inputsChanged() {
+    clearRecommendation();
+    $$('#presetChips .chip').forEach((x) => x.classList.remove('on'));
+  }
+
   async function onRecommend() {
     if (S.busy) return;
     const merchant = $('#inMerchant').value.trim();
-    const amount = parseInt($('#inAmount').value.replace(/[^\d]/g, ''), 10);
+    const value = $('#inAmount').value.replace(/,/g, '');
+    const amount = /^\d+$/.test(value) ? Number(value) : 0;
     if (!merchant) { shakeEl($('#inMerchant')); $('#inMerchant').focus(); return; }
-    if (!amount) { shakeEl($('#inAmount')); $('#inAmount').focus(); return; }
+    if (!amount || !Number.isSafeInteger(amount)) { shakeEl($('#inAmount')); $('#inAmount').focus(); return; }
 
     S.busy = true;
     const btn = $('#btnRecommend');
+    S.rec = null;
+    $('#inMerchant').readOnly = $('#inAmount').readOnly = true;
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> AI가 약관 분석 중';
     $('#recResult').innerHTML = `
@@ -331,8 +351,8 @@
     setDashTab('trace', { ping: true });
     const traceAnim = runTraceAnimation(merchant, amount);
     try {
-      const [r] = await Promise.all([call('recommendPayment', { merchant, amount }), traceAnim]);
-      S.rec = { ...r, merchant, amount };
+      const [r] = await Promise.all([call('recommendPayment', { merchant, amount, preference: S.preference }), traceAnim]);
+      S.rec = { ...r, amount };
       renderRecResult(S.rec);
       renderTraceResult(S.rec);
     } catch (e) {
@@ -342,27 +362,28 @@
       S.busy = false;
       btn.disabled = false;
       btn.textContent = '최적 카드 찾기';
+      $('#inMerchant').readOnly = $('#inAmount').readOnly = false;
     }
   }
 
   function renderRecResult(r) {
     const card = S.dashboard?.cards.find((c) => c.id === r.best_card_id);
     const counted = r.is_performance_counted !== false;
-    const hasDisc = r.expected_discount > 0;
+    const hasDisc = r.reward > 0;
 
     let perfHtml = '';
-    if (card) {
+    if (card && card.target_spending > 0) {
       const target = card.target_spending;
-      const nowPct = Math.min(100, (card.current_spending / target) * 100);
+      const nowPct = Math.min(100, (r.spending_before / target) * 100);
       const afterPct = Math.min(100, ((target - r.remaining_target_after_payment) / target) * 100);
       const msg = r.remaining_target_after_payment > 0
-        ? `이번 달 실적 ${manwon(target)}까지 <b>${won(r.remaining_target_after_payment)}</b> 남음`
-        : `이 결제로 이번 달 실적 ${manwon(target)} <b>달성!</b>`;
+        ? `${esc(r.period)} 실적 ${manwon(target)}까지 <b>${won(r.remaining_target_after_payment)}</b> 남음`
+        : `${r.spending_before >= target ? '이미' : '이 결제로'} ${esc(r.period)} 실적 ${manwon(target)} <b>달성!</b>`;
       perfHtml = `
         <div class="perf-change">
-          <p class="pc-text">${r.remaining_target_after_payment > 0 ? (counted ? '결제 후 ' : '할인 건은 실적 제외 · ') : ''}${msg}</p>
+          <p class="pc-text">${!counted ? '실적 제외 · ' : r.remaining_target_after_payment > 0 ? '결제 후 ' : ''}${msg}</p>
           <div class="pc-bar"><div class="now" style="width:${nowPct}%"></div><div class="add" data-w="${Math.max(0, afterPct - nowPct)}" style="left:${nowPct}%"></div></div>
-          <div class="pc-legend"><span>현재 ${num(card.current_spending)}원</span><span>${counted ? `+${num(r.amount)}원` : '변동 없음'}</span></div>
+          <div class="pc-legend"><span>현재 ${num(r.spending_before)}원</span><span>${counted ? `+${num(r.amount)}원` : '변동 없음'}</span></div>
         </div>`;
     }
 
@@ -377,26 +398,26 @@
         </div>
         <div class="rec-benefit">
           ${hasDisc
-            ? `<span class="rb-amount"><span id="recAmt">0</span><span class="unit">원 할인</span></span><span class="rb-rate">${r.discount_rate}%</span>`
-            : `<span class="rb-amount none">할인 혜택 없음</span>${counted ? '<span class="rb-rate perf">실적 인정</span>' : ''}`}
+            ? `<span class="rb-amount"><span id="recAmt">0</span><span class="unit">${esc(r.reward_unit)}</span></span><span class="rb-rate">${r.discount_rate}%</span>`
+            : `<span class="rb-amount none">예상 혜택 없음</span>${counted ? '<span class="rb-rate perf">실적 인정</span>' : ''}`}
         </div>
         <p class="rec-reason">${esc(r.reason)}</p>
         ${r.warnings?.length ? `<div class="warns">${r.warnings.map((w) => `<div class="warn"><i>!</i><span>${esc(w)}</span></div>`).join('')}</div>` : ''}
         ${perfHtml}
         ${r.alternatives?.length ? `
           <details class="alts">
-            <summary>2·3순위 카드와 비교</summary>
+            <summary>다른 카드와 비교</summary>
             ${r.alternatives.map((a, i) => `
               <div class="alt">
                 <span class="alt-rank">${i + 2}</span>
                 <div class="alt-body"><p class="alt-name">${esc(a.card_name)}</p><p class="alt-note">${esc(a.note)}</p></div>
-                <span class="alt-amt ${a.expected_discount ? '' : 'zero'}">${a.expected_discount ? `${won(a.expected_discount)}` : '0원'}</span>
+                <span class="alt-amt ${a.reward ? '' : 'zero'}">${a.reward ? `${rewardText(a)}` : '0원'}</span>
               </div>`).join('')}
           </details>` : ''}
         <button class="m-btn dark" id="btnPay">이 카드로 결제하기 <small>(알림 시뮬레이션)</small></button>
       </div>`;
 
-    if (hasDisc) animateNumber($('#recAmt'), r.expected_discount, num, 800);
+    if (hasDisc) animateNumber($('#recAmt'), r.reward, num, 800);
     const add = $('#recResult .pc-bar .add');
     if (add) requestAnimationFrame(() => requestAnimationFrame(() => { add.style.width = `${add.dataset.w}%`; }));
     $('#btnPay').addEventListener('click', onPay);
@@ -406,14 +427,11 @@
   async function onPay() {
     if (S.busy || !S.rec) return;
     const r = S.rec;
-    const d = new Date();
-    const month = S.dashboard ? +S.dashboard.summary.month.split('-')[1] : 12;
-    const text = `[${issuerOf(r.best_card_name)}카드] ${month}/18 ${pad(d.getHours())}:${pad(d.getMinutes())} ${r.merchant} ${num(r.amount)}원 일시불 승인`;
+    const dateTime = r.payment_timestamp.slice(5).replace('-', '/');
+    const text = `[${r.best_card_name}] ${dateTime} ${r.merchant} ${num(r.amount)}원 승인`;
     setMobileTab('alert');
     $('#alertResult').innerHTML = '';
-    await typeInto($('#inAlert'), text);
-    await sleep(300);
-    onAlert();
+    await onAlert(text);
   }
 
   async function typeInto(el, text) {
@@ -428,17 +446,23 @@
 
   // ================================================================== 탭 2. Trace
   const TRACE_STEPS = [
-    { key: 'Chroma RAG', title: '약관 벡터 검색', icon: '📚', running: '보유 카드 약관에서 관련 조항 검색 중' },
+    { key: 'Chroma RAG', title: '약관 조항 검색', icon: '📚', running: '보유 카드 약관에서 관련 조항 검색 중' },
     { key: 'SQLite Tool', title: '실적·한도 조회', icon: '🗄️', running: '카드별 누적 실적과 잔여 한도 조회 중' },
-    { key: 'Pydantic Output', title: '추천 리포트 생성', icon: '🧩', running: '할인액 비교 후 구조화된 추천 생성 중' },
+    { key: 'Pydantic Output', title: '추천 리포트 생성', icon: '🧩', running: '혜택과 적용 조건을 비교해 추천 생성 중' },
   ];
 
   async function runTraceAnimation(merchant, amount) {
     $('#traceEmpty').hidden = true;
     $('#traceBody').hidden = false;
+    const prefBadge = S.preference === 'discount'
+      ? '<span class="badge blue">할인 우선</span>'
+      : S.preference === 'point'
+        ? '<span class="badge blue">적립 우선</span>'
+        : '';
     $('#traceQuery').innerHTML = `
       <span class="tq-label">USER QUERY</span>
       <span class="tq-text">"<em>${esc(merchant)}</em>에서 <em>${won(amount)}</em> 결제할 건데, 뭐로 결제할까?"</span>
+      ${prefBadge}
       <span class="badge blue">POST /api/recommend</span>`;
     $('#traceTimeline').innerHTML = TRACE_STEPS.map((s, i) => `
       <li class="tl-step" data-i="${i}">
@@ -465,17 +489,27 @@
     }
   }
 
-  function highlightSnippet(text, r) {
-    const cats = { 카페: ['커피', '카페', '스타벅스', '투썸'], 배달: ['배달'], 편의점: ['편의점', 'GS25', 'CU'], 세금: ['국세', '지방세'], 공과금: ['전기', '가스', '통신'], 교통: ['대중교통', '버스', '지하철'] };
-    let out = esc(text);
-    const keys = new Set([r.merchant, ...Object.values(cats).flat().filter((k) => text.includes(k))]);
-    // 할인율·한도·실적 제외 같은 핵심 조건도 강조
-    const extra = [/\d+%/g, /건당 [\d,]+원 이상/g, /월 (통합 )?(할인)?한도 [\d,]+원/g, /전월 이용실적 산정에서 제외/g, /실적 제외/g, /할인 대상에서 제외/g];
-    [...keys].filter(Boolean).sort((a, b) => b.length - a.length).forEach((k) => {
-      out = out.split(esc(k)).join(`\u0000${esc(k)}\u0001`);
-    });
-    extra.forEach((re) => { out = out.replace(re, (m) => `\u0000${m}\u0001`); });
-    return out.replace(/\u0000+/g, '<mark>').replace(/\u0001+/g, '</mark>');
+  function similarityLabel(source) {
+    if (!Number.isFinite(source.similarity)) return '<span class="rag-score">유사도 —</span>';
+    const lexical = source.similarity_method === 'character';
+    const label = lexical ? '문자 유사도' : '유사도';
+    const method = lexical ? '겹치는 글자 조합' : '한국어 문장 모델의 의미 벡터';
+    const help = `결제 검색 내용과 약관 발췌문의 ${method}로 계산한 코사인 유사도입니다. 카드 추천 순위와는 별개입니다.`;
+    return `<span class="rag-score" title="${help}">${label} ${(source.similarity * 100).toFixed(1)}%</span>`;
+  }
+
+  function highlightSnippet(source) {
+    // Python offsets count Unicode characters, so use code points here too.
+    const chars = Array.from(source.snippet);
+    let cursor = 0;
+    let html = '';
+    for (const [start, end] of source.highlight_ranges || []) {
+      if (start < cursor || end <= start || end > chars.length) continue;
+      html += esc(chars.slice(cursor, start).join(''));
+      html += `<mark>${esc(chars.slice(start, end).join(''))}</mark>`;
+      cursor = end;
+    }
+    return html + esc(chars.slice(cursor).join(''));
   }
 
   function renderTraceResult(r) {
@@ -484,21 +518,14 @@
       if (li) li.querySelector('.tl-detail').textContent = t.detail;
     });
 
-    const pretty = JSON.stringify({
-      best_card_name: r.best_card_name, expected_discount: r.expected_discount, discount_rate: r.discount_rate,
-      warnings: r.warnings, remaining_target_after_payment: r.remaining_target_after_payment,
-      alternatives: r.alternatives,
-    }, null, 2);
-
     $('#traceDecision').innerHTML = `
       <div class="decision">
         <p class="dc-label">FINAL OUTPUT · RecommendationReport</p>
         <div class="dc-main">
           <span class="dc-card"><span class="sc-art" style="${cardVars(r.best_card_color)};width:34px;height:22px"></span>${esc(r.best_card_name)}</span>
-          <span class="dc-amt">${r.expected_discount > 0 ? `-${won(r.expected_discount)}` : '할인 0원'}</span>
+          <span class="dc-amt">${rewardText(r)}</span>
         </div>
         <p class="dc-reason">${esc(r.reason)}</p>
-        <details class="json-peek"><summary>{ } Pydantic 구조화 출력 보기</summary><pre>${esc(pretty)}</pre></details>
       </div>`;
 
     const colorOf = (name) => (S.dashboard?.cards.find((c) => c.name === name) || {}).color || '#3B82F6';
@@ -508,13 +535,17 @@
         <div class="rag" style="--c1:${shade(colorOf(s.card_name), 35)};animation-delay:${i * 90}ms">
           <div class="rag-head">
             <span class="rag-card">${esc(s.card_name)}</span>
-            <span class="rag-page">p.${esc(s.page)}</span>
+            ${s.pdf_id
+              ? `<a class="rag-page rag-pdf-link" href="/api/pdfs/${encodeURIComponent(s.pdf_id)}/file#page=${encodeURIComponent(s.page)}" target="_blank" rel="noopener" title="약관 PDF 원문 p.${esc(s.page)} 바로 열기">p.${esc(s.page)} ↗</a>`
+              : `<span class="rag-page">p.${esc(s.page)}</span>`}
             ${s.card_name === r.best_card_name && i === r.rag_sources.findIndex((x) => x.card_name === r.best_card_name) ? '<span class="rag-best">추천 근거</span>' : ''}
-            <span class="rag-score">sim ${(0.93 - i * 0.045).toFixed(2)}</span>
+            ${s.discount_rate != null ? `<span class="rag-score">혜택률 ${s.discount_rate}%</span>` : '<span class="rag-score">보충 근거</span>'}
           </div>
-          <p class="rag-text">${highlightSnippet(s.snippet, r)}</p>
+          ${s.summary
+            ? `<p class="rag-text">${esc(s.summary)}</p>`
+            : `<p class="rag-text">${highlightSnippet(s)}</p>${s.application ? `<p class="rag-text"><b>적용 결과</b> · ${esc(s.application)}</p>` : ''}`}
         </div>`).join('')
-      : '<div class="empty" style="padding:30px 10px"><p>관련 약관 조항이 없습니다. (기본 실적 조건만 적용)</p></div>';
+      : '<div class="empty" style="padding:30px 10px"><p>관련 약관 원문을 찾지 못해 저장된 카드 규칙으로 계산했습니다.</p></div>';
   }
 
   // ================================================================== 모바일: 승인 알림
@@ -526,7 +557,7 @@
       return {
         label: `${k.issuer} · ${k.merchant}`,
         tag: k.tag,
-        text: `[${k.issuer}] 12/18 ${k.time} ${k.merchant} ${num(k.amount)}원 일시불 승인`,
+        text: `[${c.name}] 12/18 ${k.time} ${k.merchant} ${num(k.amount)}원 일시불 승인`,
       };
     });
   }
@@ -541,34 +572,42 @@
       </button>`).join('')
       : '<p class="w-empty">[내 카드] 탭에서 카드를 등록하면 예시 문자가 나와요</p>';
     $$('#alertSamples .sample').forEach((b) => b.addEventListener('click', () => {
+      if (S.busy) return;
       $('#inAlert').value = samples[+b.dataset.i].text;
       onAlert();
     }));
   }
 
-  async function onAlert() {
+  async function onAlert(simulation = null) {
     if (S.busy) return;
-    const text = $('#inAlert').value.trim();
+    const text = simulation || $('#inAlert').value.trim();
     if (!text) { shakeEl($('#inAlert')); $('#inAlert').focus(); return; }
 
     S.busy = true;
     const btn = $('#btnAlert');
+    $('#inAlert').readOnly = true;
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> AI가 알림 파싱 중';
     try {
+      if (simulation) {
+        await typeInto($('#inAlert'), text);
+        await sleep(300);
+      }
       const r = await call('recordPaymentAlert', { raw_alert_text: text });
+      clearRecommendation();
       showPush(r.parsed);
       renderParsed(r.parsed);
       setDashTab('status', { ping: true });
       S.selectedCard = r.parsed.card_id;
-      renderDashboard(r.updated_dashboard, { highlightId: r.parsed.card_id, parsed: r.parsed });
-      if (S.reportShown) markReportStale();
+      renderDashboard(r.updated_dashboard, { highlightId: r.parsed.card_id, parsed: r.parsed, transactionId: r.transaction_id });
+      markReportStale();
     } catch (e) {
       $('#alertResult').innerHTML = `<div class="m-error">파싱 실패: ${esc(e.message)}</div>`;
     } finally {
       S.busy = false;
       btn.disabled = false;
       btn.textContent = '알림 수신 및 DB 반영';
+      $('#inAlert').readOnly = false;
     }
   }
 
@@ -581,7 +620,7 @@
       <div class="push-body">
         <div class="push-top"><span>${esc(issuerOf(p.card_name))}카드</span><span>지금</span></div>
         <p class="push-title">${esc(p.merchant)} ${won(p.amount)} 승인</p>
-        <p class="push-text">${p.applied_discount > 0 ? `${won(p.applied_discount)} 할인 적용` : '할인 미적용'} · 실적 ${p.is_performance_counted ? '인정' : '제외'}</p>
+        <p class="push-text">${p.reward > 0 ? `${rewardText(p)}` : '혜택 미적용'} · 실적 ${p.is_performance_counted ? '인정' : '제외'}</p>
         <span class="push-ai">✦ AI 에이전트가 실적·한도를 업데이트했어요</span>
       </div>`;
     push.classList.remove('show'); void push.offsetWidth; push.classList.add('show');
@@ -596,19 +635,24 @@
         <div class="p-row"><span>카드</span><b>${esc(p.card_name)}</b></div>
         <div class="p-row"><span>가맹점</span><b>${CATEGORY_ICON[p.category] || ''} ${esc(p.merchant)} <small style="color:#8B95A1;font-weight:500">· ${esc(p.category)}</small></b></div>
         <div class="p-row"><span>결제 금액</span><b>${won(p.amount)}</b></div>
-        <div class="p-row"><span>적용 할인</span><b class="${p.applied_discount ? 'green' : ''}">${p.applied_discount ? `-${won(p.applied_discount)}` : '0원'}</b></div>
+        <div class="p-row"><span>예상 혜택</span><b class="${p.reward ? 'green' : ''}">${p.reward ? `${rewardText(p)}` : '0원'}</b></div>
         <div class="p-row"><span>실적 인정</span><span class="p-pill ${p.is_performance_counted ? 'yes' : 'no'}">${p.is_performance_counted ? '실적 인정' : '실적 제외'}</span></div>
         <p class="p-note">${esc(p.note)}</p>
       </div>`;
   }
 
   // ================================================================== 탭 3. 월간 리포트
+  let reportVersion = 0;
   function markReportStale() {
-    $('#reportCta p').innerHTML = '<span class="stale">● 새 결제 내역이 반영되었습니다. 리포트를 다시 생성해 보세요.</span>';
+    reportVersion++;
+    if (!S.reportShown && !$('#btnReport').disabled) return;
+    $('#reportBody').innerHTML = '';
+    $('#reportCta p').innerHTML = '<span class="stale">● 카드 또는 결제 내역이 변경되었습니다. 리포트를 다시 생성해 보세요.</span>';
     markTabNew('report');
   }
 
   async function onReport() {
+    const version = reportVersion;
     const btn = $('#btnReport');
     btn.disabled = true;
     const old = btn.innerHTML;
@@ -620,11 +664,12 @@
       <div class="skeleton" style="height:220px;margin-top:22px"></div>`;
     try {
       const r = await call('generateMonthlyReport');
+      if (reportVersion !== version) return;
       renderReport(r);
       S.reportShown = true;
       $('#reportCta p').textContent = 'SQLite 결제 내역 + 카드 약관을 종합해 생성된 리포트입니다.';
     } catch (e) {
-      $('#reportBody').innerHTML = `<div class="m-error">리포트 생성 실패: ${esc(e.message)}</div>`;
+      if (version === reportVersion) $('#reportBody').innerHTML = `<div class="m-error">리포트 생성 실패: ${esc(e.message)}</div>`;
     } finally {
       btn.disabled = false;
       btn.innerHTML = old.replace('이번 달 AI 리포트 생성', '리포트 다시 생성');
@@ -637,15 +682,16 @@
     const colorOf = (name) => (S.dashboard?.cards.find((c) => c.name === name) || {}).color || '#3B82F6';
     const total = r.total_benefit_received + r.missed_benefit_amount;
     const gotPct = total ? (r.total_benefit_received / total) * 100 : 0;
+    const missedPct = total ? 100 - gotPct : 0;
 
     $('#reportBody').innerHTML = `
       <div class="report-banner">
-        <div class="rb-box got"><p class="lbl">실제 받은 혜택</p><p class="val"><span id="rpGot">0</span><small>원</small></p></div>
+        <div class="rb-box got"><p class="lbl">예상 혜택 환산액</p><p class="val"><span id="rpGot">0</span><small>원</small></p></div>
         <div class="rb-box missed"><p class="lbl">놓친 혜택 (아쉬운 금액)</p><p class="val"><span id="rpMiss">0</span><small>원</small></p></div>
         <div class="rb-box compare">
-          <p class="cmp-total">카드만 잘 골랐다면 이번 달 <b>${won(total)}</b>까지 아낄 수 있었어요</p>
-          <div class="cmp-bar"><div class="got" data-w="${gotPct}"></div><div class="miss" data-w="${100 - gotPct}"></div></div>
-          <div class="cmp-legend"><span>받은 혜택 ${gotPct.toFixed(0)}%</span><span>놓친 혜택 ${(100 - gotPct).toFixed(0)}%</span></div>
+          <p class="cmp-total">한도와 실적을 반영한 결제 변경 시 예상 혜택 <b>${won(total)}</b></p>
+          <div class="cmp-bar"><div class="got" data-w="${gotPct}"></div><div class="miss" data-w="${missedPct}"></div></div>
+          <div class="cmp-legend"><span>받은 혜택 ${gotPct.toFixed(0)}%</span><span>놓친 혜택 ${missedPct.toFixed(0)}%</span></div>
         </div>
       </div>
 
@@ -668,7 +714,7 @@
               <div><p class="ds-lbl">혜택률</p><p class="ds-val">${d.picking_rate}%</p></div>
             </div>
             <div class="ring-row">
-              <div class="ring" style="--p:${Math.min(100, recovery)};--rc:${rc}"><span>${recovery}%</span></div>
+              <div class="ring" style="--p:${Math.min(100, recovery)};--rc:${rc}"><span>${d.annual_fee ? recovery + '%' : '면제'}</span></div>
               <p class="ring-txt">연회비 대비 회수율<br><b>월 혜택 × 12 ÷ 연회비</b></p>
             </div>
             <p class="diag-comment">${esc(d.comment)}</p>
@@ -683,7 +729,7 @@
             <span class="ms-rank">${i + 1}</span>
             <div class="ms-body">
               <p class="ms-title">${esc(m.date.slice(5).replace('-', '/'))} ${esc(m.merchant)} ${won(m.amount)}<span>${esc(m.used_card)}로 결제</span></p>
-              <p class="ms-sub"><b>${esc(m.better_card)}</b>로 결제했다면 ${won(m.missed_amount)} 추가 할인 가능</p>
+              <p class="ms-sub"><b>${esc(m.better_card)}</b>로 결제했다면 ${won(m.missed_amount)} 추가 혜택 예상</p>
             </div>
             <span class="ms-amt">-${won(m.missed_amount)}</span>
           </div>`).join('')}
@@ -711,6 +757,10 @@
       $$('#reportBody .cmp-bar > div').forEach((b) => { b.style.width = `${b.dataset.w}%`; });
     }));
     typewriter($('#rpStrategy'), r.ai_strategy_summary);
+    $('#reportBody .bm-btn').addEventListener('click', () => {
+      const example = r.bm_recommended_card;
+      window.alert(`${example.card_name}\n${example.reason}\n연간 예상 추가 혜택 ${won(example.expected_extra_yearly_benefit)} (월평균 ${won(example.expected_extra_yearly_benefit / 12)})\n시연용 예시 금액입니다.`);
+    });
   }
 
   let twToken = 0;
@@ -811,6 +861,8 @@
     btn.innerHTML = '<span class="spinner dark"></span>';
     try {
       const res = await call('addUserCard', { pdf_id: pdfId });
+      clearRecommendation();
+      markReportStale();
       const dash = await call('getDashboardStatus');
       renderDashboard(dash, { highlightId: res.id });
       const card = dash.cards.find((c) => c.id === res.id);
@@ -833,6 +885,8 @@
     S.busy = true;
     try {
       await call('deleteUserCard', cardId);
+      clearRecommendation();
+      markReportStale();
       if (S.selectedCard === cardId) S.selectedCard = null;
       renderDashboard(await call('getDashboardStatus'));
       showNotice('#64748B', `${card.name} 해제됨`, '추천·실적 관리 대상에서 빠졌어요');
@@ -847,7 +901,28 @@
   async function resetAll() {
     if (S.busy) return;
     if (!window.confirm('시연 데이터를 초기화할까요?\n등록한 카드와 결제 내역이 처음 상태로 돌아갑니다.')) return;
-    await call('resetDemo');
+    S.busy = true;
+    const reportBtn = $('#btnReport');
+    if (reportBtn.disabled) {
+      S.busy = false;
+      showNotice('#64748B', '리포트 생성 중', '완료 후 다시 초기화해 주세요.');
+      return;
+    }
+    reportBtn.disabled = true;
+    try {
+      await call('resetDemo');
+      await restoreDemo();
+    } catch (e) {
+      showNotice('#E42939', '초기화 실패', e.message);
+    } finally {
+      S.busy = false;
+      reportBtn.disabled = false;
+    }
+  }
+
+  async function restoreDemo() {
+    $('#cardGrid').replaceChildren();
+    $('#push').classList.remove('show');
     S.rec = null; S.reportShown = false; S.selectedCard = null;
     $('#recResult').innerHTML = '';
     $('#alertResult').innerHTML = '';
@@ -862,26 +937,35 @@
     setMobileTab('recommend');
     setDashTab('status');
     renderDashboard(await call('getDashboardStatus'));
-    selectCard(null);
     await loadCatalog();
   }
 
   function bind() {
     $$('.seg-btn').forEach((b) => b.addEventListener('click', () => setMobileTab(b.dataset.mtab)));
+    $$('#prefSeg .pref-btn').forEach((b) => b.addEventListener('click', () => {
+      if (S.busy) return;
+      S.preference = b.dataset.pref || 'auto';
+      $$('#prefSeg .pref-btn').forEach((x) => x.classList.toggle('active', x === b));
+      inputsChanged();
+    }));
     $$('.d-tab').forEach((t) => t.addEventListener('click', () => setDashTab(t.dataset.tab)));
     $('#btnRecommend').addEventListener('click', onRecommend);
-    $('#btnAlert').addEventListener('click', onAlert);
+    $('#btnAlert').addEventListener('click', () => onAlert());
     $('#btnReport').addEventListener('click', onReport);
     $('#btnReset').addEventListener('click', resetAll);
     $('#inCatalog').addEventListener('input', renderCatalog);
     $('#txAll').addEventListener('click', () => selectCard(null));
     $('#gpsChip').addEventListener('click', () => {
+      if (S.busy) return;
+      inputsChanged();
       $('#inMerchant').value = '스타벅스';
       $('#inAmount').focus();
     });
+    $('#inMerchant').addEventListener('input', inputsChanged);
     $('#inAmount').addEventListener('input', (e) => {
-      const v = e.target.value.replace(/[^\d]/g, '');
-      e.target.value = v ? num(+v) : '';
+      inputsChanged();
+      const v = e.target.value.replace(/[,\s원]/g, '');
+      if (/^\d+$/.test(v) && Number.isSafeInteger(+v)) e.target.value = num(+v);
     });
     [$('#inMerchant'), $('#inAmount')].forEach((el) => el.addEventListener('keydown', (e) => { if (e.key === 'Enter') onRecommend(); }));
     $('#inAlert').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); onAlert(); } });

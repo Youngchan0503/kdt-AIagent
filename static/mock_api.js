@@ -350,8 +350,8 @@
   }
 
   // ---------------------------------------------------------------- 2) POST /api/recommend
-  async function recommendPayment({ merchant, amount }) {
-    if (USE_REAL_BACKEND) return http('POST', '/recommend', { merchant, amount });
+  async function recommendPayment({ merchant, amount, preference = 'auto' }) {
+    if (USE_REAL_BACKEND) return http('POST', '/recommend', { merchant, amount, preference });
     await sleep(LATENCY.recommend);
 
     merchant = String(merchant).trim();

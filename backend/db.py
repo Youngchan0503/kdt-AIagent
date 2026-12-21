@@ -3,14 +3,17 @@
 import json
 import sqlite3
 from contextlib import contextmanager
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
+from datetime import date, timedelta
+
+from backend import benefits, rules
 
 from backend.config import DB_PATH, REPORT_MONTH
 
 
 @contextmanager
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     try:
@@ -81,6 +84,10 @@ def init_db() -> None:
             """
         )
 
+        migrate_estimates = "approval_no" not in {r["name"] for r in conn.execute("PRAGMA table_info(transactions)")}
+        if migrate_estimates:
+            conn.execute("ALTER TABLE transactions ADD COLUMN approval_no TEXT NOT NULL DEFAULT ''")
+
         # Safe migrations for existing DB files
         pdf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(pdfs)").fetchall()}
         pdf_migrations = [
@@ -105,12 +112,15 @@ def init_db() -> None:
         if "image_url" not in card_cols:
             conn.execute("ALTER TABLE cards ADD COLUMN image_url TEXT NOT NULL DEFAULT ''")
 
+        if migrate_estimates:
+            refresh_estimates(conn, snapshot(conn))
+
 
 def seed_virtual_user_demo() -> None:
     """
     실제 학습된 공식 PDF 3장(BC바로카드 페이북카드, LOCA 365, SC제일은행-현대카드 M BOOST)을 기반으로
     '이미 몇 달째 사용 중인 가상 사용자'의 12월 지갑·결제 내역·놓친 혜택을 채웁니다.
-    모든 할인액은 각 카드 실제 약관의 항목별·월 통합 한도 이내로 정확히 일치합니다.
+    거래별 예상 혜택과 실적은 PDF 정책에 따라 다시 계산합니다.
     (학습된 pdfs 테이블과 Chroma 벡터는 절대 건드리지 않습니다.)
     """
     with get_conn() as conn:
@@ -121,17 +131,23 @@ def seed_virtual_user_demo() -> None:
         if not pdfs:
             return
 
-        # 시연용 기본 지갑 카드 3장: pdf_1(BC 페이북), pdf_2(LOCA 365), pdf_5(현대카드 M BOOST)
-        # (pdf_4 롯데 Weekly 체크카드는 [내 카드] 탭에서 시연 중 추가 가능하도록 카탈로그에 대기)
-        wallet_pdf_ids = [pid for pid in ("pdf_1", "pdf_2", "pdf_5") if pid in pdfs]
-        if not wallet_pdf_ids:
-            wallet_pdf_ids = list(pdfs.keys())[:3]
+        # 시연용 기본 지갑 카드 4장: pdf_2(LOCA 365), pdf_5(현대카드 M BOOST), pdf_8(삼성 iD ON), pdf_9(신한카드 처음)
+        # (할인형 2 + 적립형 2 구성; 나머지 카드는 [내 카드] 탭 카탈로그에 대기)
+        preferred_order = ("pdf_9", "pdf_2", "pdf_5", "pdf_8")
+        wallet_pdf_ids = [pid for pid in preferred_order if pid in pdfs]
+        if len(wallet_pdf_ids) < 4:
+            for pid in pdfs:
+                if pid not in wallet_pdf_ids:
+                    wallet_pdf_ids.append(pid)
+                if len(wallet_pdf_ids) == 4:
+                    break
 
         pdf_to_card_id: Dict[str, str] = {}
         card_types = {
-            "pdf_1": "온라인쇼핑 주력",
-            "pdf_2": "공과금·배달 특화",
-            "pdf_5": "카페·편의점 서브",
+            "pdf_9": "일상·소비 적립",
+            "pdf_2": "공과금·배달 할인",
+            "pdf_5": "카페·편의점 적립",
+            "pdf_8": "커피·배달·교통 할인",
         }
         for idx, pid in enumerate(wallet_pdf_ids, start=1):
             p = pdfs[pid]
@@ -161,13 +177,13 @@ def seed_virtual_user_demo() -> None:
                 ),
             )
 
-        c1 = pdf_to_card_id.get("pdf_1")
+        c1 = pdf_to_card_id.get("pdf_9") or pdf_to_card_id.get("pdf_1")
         c2 = pdf_to_card_id.get("pdf_2")
         c3 = pdf_to_card_id.get("pdf_5")
+        c4 = pdf_to_card_id.get("pdf_8")
         if not (c1 and c2 and c3):
             return
 
-        # 실제 약관 항목별 월 한도(LOCA 365 항목별 5,000원, BC 페이북 40만 구간 종합몰 5,000원/패션몰 5,000원) 100% 준수
         demo_txs = [
             ("tx_14", "2026-12-18 08:50", c3, "스타벅스", "카페", 12000, 360, 1),
             ("tx_13", "2026-12-17 21:10", c1, "쿠팡", "쇼핑", 75000, 3000, 1),
@@ -184,6 +200,13 @@ def seed_virtual_user_demo() -> None:
             ("tx_2",  "2026-12-02 15:00", c2, "이마트", "마트", 225000, 0, 1),
             ("tx_1",  "2026-12-01 18:30", c3, "코스트코", "기타", 190000, 950, 1),
         ]
+        if c4:
+            demo_txs.extend([
+                ("tx_18", "2026-12-17 14:15", c4, "투썸플레이스", "카페", 11000, 0, 1),
+                ("tx_17", "2026-12-13 19:20", c4, "요기요", "배달", 24000, 0, 1),
+                ("tx_16", "2026-12-09 08:15", c4, "지하철", "교통", 35000, 0, 1),
+                ("tx_15", "2026-12-03 18:10", c4, "홈플러스", "마트", 170000, 0, 1),
+            ])
         for row in demo_txs:
             conn.execute(
                 """
@@ -193,22 +216,7 @@ def seed_virtual_user_demo() -> None:
                 row,
             )
 
-        n1 = pdfs["pdf_1"]["card_name"]
-        n2 = pdfs["pdf_2"]["card_name"]
-        n3 = pdfs["pdf_5"]["card_name"]
-        demo_missed = [
-            ("2026-12-11", "쿠팡", 100000, n3, n1, 3500),
-            ("2026-12-04", "배달의민족", 30000, n3, n2, 2850),
-            ("2026-12-01", "코스트코", 190000, n3, n1, 950),
-        ]
-        for m in demo_missed:
-            conn.execute(
-                """
-                INSERT INTO missed_benefits (date, merchant, amount, used_card, better_card, missed_amount)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                m,
-            )
+        refresh_estimates(conn, snapshot(conn))
 
 
 def reset_db() -> None:
@@ -358,7 +366,7 @@ def list_pdfs() -> List[dict]:
             "annual_fee": int(r["annual_fee"]),
             "filename": r["filename"],
             "uploaded_at": r["uploaded_at"],
-            "extracted_tags": json.loads(r["extracted_tags"]),
+            "extracted_tags": benefits.TAGS.get(benefits.edition(r["filename"]), json.loads(r["extracted_tags"])),
             "chunks": r["chunks"],
         }
         for r in rows
@@ -491,6 +499,8 @@ def add_user_card(
             ),
         )
 
+        refresh_estimates(conn, snapshot(conn))
+
     return {
         "id": card_id,
         "pdf_id": linked_pdf_id,
@@ -502,8 +512,11 @@ def add_user_card(
 def delete_user_card(card_id: str) -> bool:
     """내 지갑(탭 1)에서 카드만 제거합니다 (탭 4 약관 DB는 그대로 유지)."""
     with get_conn() as conn:
+        conn.execute("DELETE FROM missed_benefits WHERE used_card = (SELECT name FROM cards WHERE id = ?)", (card_id,))
         conn.execute("DELETE FROM transactions WHERE card_id = ?", (card_id,))
         cur = conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+        if cur.rowcount:
+            refresh_estimates(conn, snapshot(conn))
         return cur.rowcount > 0
 
 
@@ -512,226 +525,114 @@ def delete_user_card(card_id: str) -> bool:
 # =====================================================================
 
 
+def snapshot(conn, month=REPORT_MONTH):
+    """Read one consistent view. Stored estimates are a cache, never the input for pricing."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    previous = (date.fromisoformat(month + "-01") - timedelta(days=1)).isoformat()[:7]
+    prior = {r["card_id"]: r["spent"] for r in conn.execute(
+        """SELECT card_id, SUM(CASE WHEN is_performance_counted THEN amount ELSE 0 END) spent
+           FROM transactions WHERE timestamp LIKE ? GROUP BY card_id""", (previous + "%",))}
+    grouped = {}
+    for r in conn.execute("SELECT * FROM transactions WHERE timestamp LIKE ? ORDER BY timestamp, rowid", (month + "%",)):
+        tx = dict(r)
+        tx["category"] = rules.categorize_keyword(tx["merchant"])
+        grouped.setdefault(tx["card_id"], []).append(tx)
+    cards = []
+    for row in conn.execute("""SELECT c.*, p.filename FROM cards c LEFT JOIN pdfs p ON c.pdf_id=p.id
+                               ORDER BY c.rowid"""):
+        c = dict(row)
+        c["rules"] = json.loads(c.pop("rules_json") or "{}")
+        c["kind"] = benefits.edition(c["filename"])
+        c["prior"] = prior.get(c["id"])
+        c["prev_month_spending"] = int(prior.get(c["id"]) or 0)
+        c["spending_basis"] = str((c["rules"] or {}).get("spending_basis") or "전월")
+        c["main_benefits"] = json.loads(c["main_benefits"])
+        rows = grouped.get(c["id"], [])
+        for tx in rows:
+            tx["card_name"] = c["name"]
+        cards.append(benefits.settle(c, rows))
+    return cards
+
+
 def get_cards_with_aggregates(month: str = REPORT_MONTH) -> List[dict]:
-    month_prefix = f"{month}%"
     with get_conn() as conn:
-        cards_rows = conn.execute("SELECT * FROM cards ORDER BY rowid ASC").fetchall()
-        tx_rows = conn.execute(
-            """
-            SELECT card_id,
-                   COALESCE(SUM(CASE WHEN is_performance_counted = 1 THEN amount ELSE 0 END), 0) AS counted_spent,
-                   COALESCE(SUM(discount), 0) AS used_discount,
-                   COALESCE(SUM(amount), 0) AS total_spent
-            FROM transactions
-            WHERE timestamp LIKE ?
-            GROUP BY card_id
-            """,
-            (month_prefix,),
-        ).fetchall()
-
-    agg_map = {r["card_id"]: dict(r) for r in tx_rows}
-    result: List[dict] = []
-    for r in cards_rows:
-        agg = agg_map.get(r["id"], {"counted_spent": 0, "used_discount": 0, "total_spent": 0})
-        try:
-            rules_obj = json.loads(r["rules_json"] or "{}")
-        except Exception:
-            rules_obj = {}
-        result.append(
-            {
-                "id": r["id"],
-                "pdf_id": r["pdf_id"],
-                "name": r["name"],
-                "issuer": r["issuer"],
-                "card_type": r["card_type"],
-                "color": r["color"],
-                "image_url": r["image_url"] or None,
-                "annual_fee": int(r["annual_fee"]),
-                "target_spending": int(r["target_spending"]),
-                "max_discount": int(r["max_discount"]),
-                "main_benefits": json.loads(r["main_benefits"]),
-                "rules": rules_obj,
-                "current_spending": int(agg["counted_spent"]),
-                "used_discount": int(agg["used_discount"]),
-                "total_spent": int(agg["total_spent"]),
-            }
-        )
-    return result
+        return snapshot(conn, month)
 
 
-def get_sub_category_used_map(month: str = REPORT_MONTH) -> Dict[Tuple[str, str], int]:
-    month_prefix = f"{month}%"
-    with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT card_id, category, COALESCE(SUM(discount), 0) AS used
-            FROM transactions
-            WHERE timestamp LIKE ?
-            GROUP BY card_id, category
-            """,
-            (month_prefix,),
-        ).fetchall()
-    return {(r["card_id"], r["category"]): int(r["used"]) for r in rows}
-
-
-def get_transactions(
-    month: str = REPORT_MONTH,
-    card_id: Optional[str] = None,
-    limit: Optional[int] = None,
-) -> List[dict]:
-    month_prefix = f"{month}%"
-    params: list = [month_prefix]
-    where = "t.timestamp LIKE ?"
-    if card_id:
-        where += " AND t.card_id = ?"
-        params.append(card_id)
-
-    sql = f"""
-        SELECT t.id, t.timestamp, t.card_id, c.name AS card_name,
-               t.merchant, t.category, t.amount, t.discount, t.is_performance_counted
-        FROM transactions t
-        JOIN cards c ON t.card_id = c.id
-        WHERE {where}
-        ORDER BY t.timestamp DESC, t.rowid DESC
-    """
-    if limit is not None:
-        sql += " LIMIT ?"
-        params.append(limit)
-
-    with get_conn() as conn:
-        rows = conn.execute(sql, params).fetchall()
-
-    return [
-        {
-            "id": r["id"],
-            "timestamp": r["timestamp"],
-            "card_id": r["card_id"],
-            "card_name": r["card_name"],
-            "merchant": r["merchant"],
-            "category": r["category"],
-            "amount": int(r["amount"]),
-            "discount": int(r["discount"]),
-            "is_performance_counted": bool(r["is_performance_counted"]),
-        }
-        for r in rows
-    ]
+def dashboard(cards, month=REPORT_MONTH):
+    total = sum(c["total_spent"] for c in cards)
+    benefit = sum(c["used_discount"] for c in cards)
+    rows = [t for c in cards for t in c["transactions"]]
+    rows.sort(key=lambda t: (t["timestamp"], int(t["id"][3:]) if t["id"][3:].isdigit() else 0), reverse=True)
+    return {
+        "summary": {"month": month, "total_spent": total, "total_benefit": benefit,
+                    "picking_rate": round(100 * benefit / total, 2) if total else 0},
+        "cards": cards, "recent_transactions": rows[:10],
+    }
 
 
 def get_dashboard_status(month: str = REPORT_MONTH) -> dict:
-    cards = get_cards_with_aggregates(month)
-    total_spent = sum(c["total_spent"] for c in cards)
-    total_benefit = sum(c["used_discount"] for c in cards)
-    picking_rate = round((total_benefit / total_spent) * 100, 2) if total_spent > 0 else 0.0
-    recent = get_transactions(month=month, limit=10)
-
-    public_cards = [
-        {
-            "id": c["id"],
-            "name": c["name"],
-            "card_type": c["card_type"],
-            "color": c["color"],
-            "image_url": c.get("image_url") or None,
-            "annual_fee": c["annual_fee"],
-            "current_spending": c["current_spending"],
-            "target_spending": c["target_spending"],
-            "used_discount": c["used_discount"],
-            "max_discount": c["max_discount"],
-            "main_benefits": c["main_benefits"],
-        }
-        for c in cards
-    ]
-
-    return {
-        "summary": {
-            "month": month,
-            "total_spent": total_spent,
-            "total_benefit": total_benefit,
-            "picking_rate": picking_rate,
-        },
-        "cards": public_cards,
-        "recent_transactions": recent,
-    }
+    return dashboard(get_cards_with_aggregates(month), month)
 
 
 def get_card_transactions_detail(card_id: str, month: str = REPORT_MONTH) -> Optional[dict]:
-    cards = get_cards_with_aggregates(month)
-    card = next((c for c in cards if c["id"] == card_id), None)
+    card = next((c for c in get_cards_with_aggregates(month) if c["id"] == card_id), None)
     if not card:
         return None
-    txs = get_transactions(month=month, card_id=card_id, limit=None)
+    txs = card["transactions"][::-1]
     return {
-        "card_id": card["id"],
-        "card_name": card["name"],
-        "month": month,
-        "counted_total": card["current_spending"],
-        "excluded_total": card["total_spent"] - card["current_spending"],
-        "discount_total": card["used_discount"],
-        "transaction_count": len(txs),
-        "transactions": txs,
+        "card_id": card_id, "card_name": card["name"], "month": month,
+        "counted_total": card["counted_total"], "excluded_total": card["total_spent"] - card["counted_total"],
+        "discount_total": card["used_discount"], "transaction_count": len(txs), "transactions": txs,
+        "bonus_points": card["bonus_points"],
     }
 
 
-def insert_transaction_and_missed(
-    timestamp: str,
-    card_id: str,
-    merchant: str,
-    category: str,
-    amount: int,
-    discount: int,
-    is_performance_counted: bool,
-    missed: Optional[dict] = None,
-) -> str:
+def refresh_estimates(conn, cards):
+    # Backdated approvals and changes of tier can affect earlier estimates.
+    conn.executemany("""UPDATE transactions SET discount=?, is_performance_counted=?, category=?
+                        WHERE id=? AND (discount<>? OR is_performance_counted<>? OR category<>?)""",
+                     [(t["discount"], t["counted"], t["category"], t["id"],
+                       t["discount"], t["counted"], t["category"]) for c in cards for t in c["transactions"]])
+    cases = benefits.missed_cases(cards)
+    conn.execute("DELETE FROM missed_benefits WHERE date LIKE ?", (REPORT_MONTH + "%",))
+    conn.executemany("""INSERT INTO missed_benefits (date, merchant, amount, used_card, better_card, missed_amount)
+                        VALUES (:date,:merchant,:amount,:used_card,:better_card,:missed_amount)""", cases)
+    return cases
+
+
+def record_alert(text):
+    # Reserve the write lock BEFORE duplicate checks, ID allocation and cap evaluation.
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cards = snapshot(conn)
+        parsed = rules.parse_alert_regex(text, cards)
+        card = parsed["card"]
+        ref = parsed["approval_no"]
+        for tx in card["transactions"]:
+            if ref and tx["approval_no"]:
+                duplicate = ref == tx["approval_no"]
+            else:
+                duplicate = (tx["timestamp"] == parsed["timestamp"] and tx["amount"] == parsed["amount"]
+                             and benefits.compact(tx["merchant"]) == benefits.compact(parsed["merchant"]))
+            if duplicate:
+                raise ValueError("이미 반영한 승인입니다. 별도 결제라면 승인번호 또는 초 단위 시간을 확인해 주세요.")
         tx_id = _next_seq(conn, "transactions", "tx_")
-        conn.execute(
-            """
-            INSERT INTO transactions (id, timestamp, card_id, merchant, category, amount, discount, is_performance_counted)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                tx_id,
-                timestamp,
-                card_id,
-                merchant,
-                category,
-                amount,
-                discount,
-                1 if is_performance_counted else 0,
-            ),
-        )
-        if missed:
-            conn.execute(
-                """
-                INSERT INTO missed_benefits (date, merchant, amount, used_card, better_card, missed_amount)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    missed["date"],
-                    missed["merchant"],
-                    missed["amount"],
-                    missed["used_card"],
-                    missed["better_card"],
-                    missed["missed_amount"],
-                ),
-            )
-    return tx_id
+        conn.execute("""INSERT INTO transactions
+                     (id, timestamp, card_id, merchant, category, amount, discount, is_performance_counted, approval_no)
+                     VALUES (?,?,?,?,?,?,0,0,?)""",
+                     (tx_id, parsed["timestamp"], card["id"], parsed["merchant"],
+                      rules.categorize_keyword(parsed["merchant"]), parsed["amount"], ref))
+        updated = snapshot(conn)
+        cases = refresh_estimates(conn, updated)
+        row = next(t for c in updated for t in c["transactions"] if t["id"] == tx_id)
+        current = next(c for c in updated if c["id"] == card["id"])
+        row["benefit_change"] = current["used_discount"] - card["used_discount"]
+        missed = next((m for m in cases if m["tx_id"] == tx_id), None)
+        return row, missed, dashboard(updated)
 
 
-def get_missed_benefits_summary(month: str = REPORT_MONTH) -> Tuple[int, List[dict]]:
-    month_prefix = f"{month}%"
-    with get_conn() as conn:
-        total_row = conn.execute(
-            "SELECT COALESCE(SUM(missed_amount), 0) AS total FROM missed_benefits WHERE date LIKE ?",
-            (month_prefix,),
-        ).fetchone()
-        top_rows = conn.execute(
-            """
-            SELECT date, merchant, amount, used_card, better_card, missed_amount
-            FROM missed_benefits
-            WHERE date LIKE ?
-            ORDER BY missed_amount DESC, id DESC
-            LIMIT 3
-            """,
-            (month_prefix,),
-        ).fetchall()
-    return int(total_row["total"]), [dict(r) for r in top_rows]
+def get_missed_benefits_summary(month: str = REPORT_MONTH, cards=None) -> Tuple[int, List[dict]]:
+    cases = benefits.missed_cases(get_cards_with_aggregates(month) if cards is None else cards)
+    return sum(c["missed_amount"] for c in cases), cases[:3]

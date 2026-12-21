@@ -4,9 +4,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List
 
-from urllib.parse import urlparse
-
 from fastapi import APIRouter, FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend import agent, db, rag, rules
@@ -26,7 +25,6 @@ from backend.schemas import (
     RecommendRequest,
     RecommendResponse,
     ResetDemoResponse,
-    UrlUploadRequest,
 )
 
 
@@ -91,7 +89,7 @@ def recommend_payment(req: RecommendRequest):
     if not req.merchant.strip():
         raise HTTPException(status_code=422, detail="가맹점명을 입력해 주세요.")
     try:
-        return agent.recommend_payment_agent(req.merchant, req.amount)
+        return agent.recommend_payment_agent(req.merchant, req.amount, req.preference)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -161,69 +159,6 @@ async def upload_card_pdf(file: UploadFile = File(...)):
     chunk_count = rag.ingest_documents_to_chroma(
         raw_docs=raw_docs,
         pdf_id=rec["id"],
-        card_id=rec["card_id"],
-        card_name=rec["card_name"],
-    )
-    if chunk_count > 0:
-        db.update_pdf_chunks(rec["id"], chunk_count)
-
-    return PdfUploadResponse(
-        card_id=rec["card_id"],
-        card_name=rec["card_name"],
-        filename=rec["filename"],
-        uploaded_at=rec["uploaded_at"],
-        extracted_tags=rec["extracted_tags"],
-    )
-
-
-# 5-2) POST /api/upload-url — 카드 상품 URL 크롤링 → 약관 DB(pdfs) + Chroma 저장
-@api_router.post("/upload-url", response_model=PdfUploadResponse)
-def upload_card_url(req: UrlUploadRequest):
-    url = req.url.strip()
-    if not (url.startswith("http://") or url.startswith("https://")):
-        raise HTTPException(status_code=400, detail="http:// 또는 https://로 시작하는 올바른 URL을 입력해 주세요.")
-
-    try:
-        raw_docs, full_text = rag.load_url_documents(url)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    parsed_url = urlparse(url)
-    source_label = f"{parsed_url.netloc}{parsed_url.path}"[:80]
-    existing_pdfs = db.list_pdfs()
-
-    try:
-        profile = agent.extract_card_profile_from_pdf(
-            filename=source_label,
-            full_text=full_text,
-            existing_count=len(existing_pdfs),
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"URL 약관 분석 중 오류가 발생했습니다: {e}")
-
-    uploaded_at = f"{REPORT_YEAR:04d}-{DEMO_MONTH:02d}-{DEMO_DAY:02d}"
-
-    rec = db.insert_pdf_catalog(
-        card_name=profile["card_name"],
-        issuer=profile["issuer"],
-        card_type=profile["card_type"],
-        color=profile["color"],
-        annual_fee=profile["annual_fee"],
-        target_spending=profile["target_spending"],
-        max_discount=profile["max_discount"],
-        main_benefits=profile["main_benefits"],
-        rules_obj=profile["rules_obj"],
-        filename=source_label,
-        uploaded_at=uploaded_at,
-        chunks=0,
-    )
-
-    chunk_count = rag.ingest_documents_to_chroma(
-        raw_docs=raw_docs,
-        pdf_id=rec["id"],
-        card_id=rec["card_id"],
         card_name=rec["card_name"],
     )
     if chunk_count > 0:
@@ -245,6 +180,21 @@ def list_card_pdfs():
 
 
 # 7) DELETE /api/pdfs/{pdf_id} — 약관 DB + Chroma에서만 삭제
+@api_router.get("/pdfs/{pdf_id}/file")
+def get_card_pdf_file(pdf_id: str):
+    pdf_rec = db.get_pdf_by_id(pdf_id)
+    if not pdf_rec:
+        raise HTTPException(status_code=404, detail="약관 PDF를 찾을 수 없어요.")
+    file_path = PDF_DIR / pdf_rec["filename"]
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="서버에 PDF 원본 파일이 존재하지 않아요.")
+    return FileResponse(
+        path=str(file_path),
+        media_type="application/pdf",
+        content_disposition_type="inline",
+    )
+
+
 @api_router.delete("/pdfs/{pdf_id}", response_model=DeletePdfResponse)
 def delete_card_pdf(pdf_id: str):
     if not db.delete_pdf_only(pdf_id):

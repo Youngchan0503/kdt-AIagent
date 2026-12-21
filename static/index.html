@@ -6,7 +6,7 @@
   <title>오늘 뭐로 결제할까? — 카드 혜택 최적화 AI 에이전트</title>
   <!-- 폰트: 오프라인이면 시스템 한글 폰트로 자동 대체 -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=hybrid-4">
 </head>
 <body>
 <div class="app">
@@ -56,13 +56,19 @@
 
               <div class="m-card">
                 <label class="m-label" for="inMerchant">어디서 결제하나요?</label>
-                <input id="inMerchant" class="m-input" placeholder="가맹점 이름 (예: 스타벅스)" autocomplete="off">
+                <input id="inMerchant" class="m-input" placeholder="예) 스타벅스, 12/19 식당, GS칼텍스 30L" autocomplete="off">
                 <label class="m-label" for="inAmount">얼마인가요?</label>
                 <div class="m-amount">
                   <input id="inAmount" class="m-input" inputmode="numeric" placeholder="0" autocomplete="off">
                   <span>원</span>
                 </div>
                 <div class="chips" id="presetChips"></div>
+                <label class="m-label">추천 기준</label>
+                <div class="pref-seg" id="prefSeg" role="radiogroup" aria-label="추천 기준">
+                  <button type="button" class="pref-btn active" data-pref="auto">혜택 최대</button>
+                  <button type="button" class="pref-btn" data-pref="discount">할인 우선</button>
+                  <button type="button" class="pref-btn" data-pref="point">적립 우선</button>
+                </div>
                 <button id="btnRecommend" class="m-btn primary">최적 카드 찾기</button>
               </div>
 
@@ -148,9 +154,9 @@
             <p class="kpi-sub" id="kpiMonth">2026년 12월</p>
           </div>
           <div class="kpi">
-            <p class="kpi-label">이번 달 받은 총 혜택</p>
+            <p class="kpi-label">이번 달 예상 혜택</p>
             <p class="kpi-value accent-green"><span id="kpiBenefit">0</span><small>원</small></p>
-            <p class="kpi-sub">할인·적립 합계</p>
+            <p class="kpi-sub">M포인트는 H-Coin 기준 환산</p>
           </div>
           <div class="kpi">
             <p class="kpi-label">평균 혜택률</p>
@@ -177,7 +183,7 @@
         </div>
         <div class="table-wrap">
           <table class="tx">
-            <thead><tr><th>일시</th><th>카드</th><th>가맹점</th><th class="r">금액</th><th class="r">적용 할인</th><th class="c">실적 인정</th></tr></thead>
+            <thead><tr><th>일시</th><th>카드</th><th>가맹점</th><th class="r">금액</th><th class="r">예상 혜택</th><th class="c">실적 인정</th></tr></thead>
             <tbody id="txBody"></tbody>
           </table>
         </div>
@@ -199,7 +205,7 @@
               <div id="traceDecision"></div>
             </div>
             <div class="panel">
-              <div class="panel-head"><h3>검색된 약관 원문</h3><span class="src-tag" id="ragCount">RAG Sources</span></div>
+              <div class="panel-head"><h3>약관 근거 요약</h3><span class="src-tag" id="ragCount">RAG Sources</span></div>
               <div class="rag-list" id="ragList"></div>
             </div>
           </div>
@@ -225,7 +231,7 @@
   </section>
 </div>
 
-<script src="mock_api.js"></script>
-<script src="app.js"></script>
+<script src="mock_api.js?v=hybrid-4"></script>
+<script src="app.js?v=hybrid-5"></script>
 </body>
 </html>
