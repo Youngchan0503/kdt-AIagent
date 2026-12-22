@@ -100,9 +100,34 @@ def calculate_benefit(
     }
 
 
+def _join_overlapping(parts: List[str], max_overlap: int = 200, min_overlap: int = 20) -> str:
+    """Join chunks split with chunk_overlap, dropping the text repeated at each boundary."""
+    out = ""
+    for part in parts:
+        if not out:
+            out = part
+            continue
+        cut = 0
+        for k in range(min(len(out), len(part), max_overlap), min_overlap - 1, -1):
+            if out.endswith(part[:k]):
+                cut = k
+                break
+        out = out + part[cut:] if cut else out + "\n" + part
+    return out
+
+
 def _read_full_pdf_page(pdf_id: str, filename: str, page: int) -> str:
-    """Read full clean text of a single PDF page from Chroma chunks (pdftotext/Vision-cleaned), falling back to PDF."""
+    """Read full clean text of a single PDF page.
+
+    Order: stored page text (pdf_pages, saved at upload) -> stitched Chroma chunks -> PDF text extraction.
+    """
     if pdf_id and page > 0:
+        try:
+            stored = db.get_pdf_page(pdf_id, page)
+            if stored and rag._korean_ratio(stored) >= 0.05:
+                return stored
+        except Exception:
+            pass
         try:
             rows = rag._get_vectorstore().get(
                 where={"$and": [{"pdf_id": pdf_id}, {"page": page}]},
@@ -117,7 +142,7 @@ def _read_full_pdf_page(pdf_id: str, filename: str, page: int) -> str:
                 return int(tail) if tail.isdigit() else 0
             ordered = sorted(zip(ids, metas, docs), key=lambda x: _chunk_idx(str(x[0])))
             parts = [str((m or {}).get("raw_text") or d or "").strip() for _id, m, d in ordered if (m or d)]
-            joined = "\n".join(p for p in parts if p)
+            joined = _join_overlapping([p for p in parts if p])
             if joined and rag._korean_ratio(joined) >= 0.05:
                 return joined
         except Exception:
@@ -485,11 +510,19 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
             if "한도" in option["note"]:
                 hit["application"] += f" · {option['note']}"
 
-    # Grounded LLM plain-Korean summary for each RAG source (online only; offline falls back to verbatim snippet)
-    if llm is not None and hits:
+    # Prefer the summary written by create_agent: it read the full PDF page(s), not the 280-char snippet.
+    for hit, opt in zip(hits, option_by_hit):
+        agent_sum = (opt or {}).get("agent_summary")
+        if agent_sum:
+            hit["summary"] = agent_sum
+
+    # Grounded LLM plain-Korean summary only for sources the agent did not summarize
+    # (online only; offline falls back to verbatim snippet)
+    pending = [(hit, opt) for hit, opt in zip(hits, option_by_hit) if not hit.get("summary")]
+    if llm is not None and pending:
         try:
             ctx_lines = []
-            for idx, (hit, opt) in enumerate(zip(hits, option_by_hit), start=1):
+            for idx, (hit, opt) in enumerate(pending, start=1):
                 if opt:
                     c_opt = opt["card"]
                     cur_sp = int(c_opt.get("current_spending") or 0)
@@ -524,7 +557,7 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
                 )
             summary_prompt = (
                 "당신은 신용카드 약관 해설 AI입니다.\n"
-                f"가맹점 '{merchant}' (업종: {category}), 결제 금액 {rules.won(amount)}에 대해 아래 {len(hits)}건의 카드별 약관 근거를 "
+                f"가맹점 '{merchant}' (업종: {category}), 결제 금액 {rules.won(amount)}에 대해 아래 {len(pending)}건의 카드별 약관 근거를 "
                 "표 기호(|)나 깨진 문구 없이 각 항목당 한국어 3~4문장으로 친절하고 명확하게 요약하세요.\n"
                 "각 요약에 반드시 포함할 내용:\n"
                 "① 적용/제외 근거: 혜택 적용 또는 제외 이유, 적용 혜택률과 예상 혜택(원/포인트)을 확정 계산 숫자 그대로 명시\n"
@@ -536,7 +569,7 @@ def recommend_payment_agent(merchant: str, amount: int, preference: str = "auto"
             )
             out_sum: LLMSourceSummaries = llm.with_structured_output(LLMSourceSummaries).invoke(summary_prompt)
             if out_sum and out_sum.source_summaries:
-                for hit, sm in zip(hits, out_sum.source_summaries):
+                for (hit, _opt), sm in zip(pending, out_sum.source_summaries):
                     cleaned = (sm or "").strip()
                     if len(cleaned) >= 10:
                         hit["summary"] = cleaned

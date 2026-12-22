@@ -102,14 +102,36 @@ def _load_text_fallback(file_path: Path) -> List[Document]:
     return raw_docs
 
 
+EMPTY_PAGE_MARK = "[빈 페이지]"
+
 _VISION_PAGE_PROMPT = (
     "당신은 한국 신용카드 상품설명서/약관 문서 정밀 변환기입니다.\n"
     "첨부된 페이지 이미지의 모든 텍스트, 표, 각주, 예외 조건을 빠짐없이 깔끔한 Markdown으로 변환하세요.\n\n"
     "규칙:\n"
     "1. 표는 반드시 Markdown 표(| 열1 | 열2 |) 형식으로 변환하고, 병합된 셀의 행·열 관계가 깨지지 않게 정확히 풀어 쓰세요.\n"
     "2. 숫자(할인율 %, 금액, 전월실적 구간, 월 한도, 건당 최소금액, 횟수)를 절대 임의로 바꾸거나 생략하지 마세요.\n"
-    "3. 이미지에 없는 내용을 지어내지 말고, 부가 설명이나 인사말 없이 변환된 Markdown 본문만 출력하세요."
+    "3. 이미지에 없는 내용을 지어내지 말고, 부가 설명이나 인사말 없이 변환된 Markdown 본문만 출력하세요.\n"
+    "4. 표지, 카드 사진, 로고만 있는 페이지처럼 혜택·조건·약관 내용이 없는 페이지는 다른 말 없이 "
+    f"{EMPTY_PAGE_MARK} 한 줄만 출력하세요."
 )
+
+# Pages with nothing to convert (cover, card photo). The model sometimes answers them with an apology
+# instead of the mark, so both are treated as "no content".
+_REFUSAL_PATTERNS = re.compile(
+    r"죄송하지만|죄송합니다|처리할 수 없|변환할 수 없|추출할 수 없|도와드릴 수 없|"
+    r"I'?m sorry|I can(?:no|')t (?:help|assist|process)|unable to (?:help|assist|process)",
+    re.IGNORECASE,
+)
+MIN_FALLBACK_CHARS = 100  # text extraction shorter than this on an empty page is just a title or logo
+
+
+def _is_empty_page(text: str) -> bool:
+    """True when a Vision result says the page has no terms content (mark, apology, or nothing)."""
+    t = (text or "").strip()
+    if not t or EMPTY_PAGE_MARK in t:
+        return True
+    # A real page is long; an apology is a sentence or two. Only short replies are checked for apology wording.
+    return len(t) < 300 and bool(_REFUSAL_PATTERNS.search(t))
 
 
 def _strip_code_fence(text: str) -> str:
@@ -187,19 +209,31 @@ def _load_with_vision_llm(file_path: Path) -> List[Document]:
             results = list(pool.map(_worker, enumerate(image_paths)))
 
     fallback_map: Dict[int, str] = {}
-    if any(txt is None for _idx, txt in results):
+    if any(txt is None or _is_empty_page(txt) for _idx, txt in results):
         for fb_doc in _load_text_fallback(file_path):
             pg = int(fb_doc.metadata.get("page", 0))
             fallback_map[pg] = (fb_doc.page_content or "").strip()
 
     docs: List[Document] = []
     for idx, txt in sorted(results, key=lambda x: x[0]):
-        final_txt = (txt or fallback_map.get(idx, "")).strip()
+        fb = fallback_map.get(idx, "")
+        if txt is None:
+            # Vision call failed: use the page's extracted text
+            final_txt, parser = fb, "text_fallback"
+        elif _is_empty_page(txt):
+            # Nothing to convert (cover, card photo): skip the page unless text extraction finds real content
+            if len(fb) < MIN_FALLBACK_CHARS:
+                logging.getLogger(__name__).info("Skipping page %d of %s: no terms content", idx + 1, file_path.name)
+                continue
+            final_txt, parser = fb, "text_fallback"
+        else:
+            final_txt, parser = txt, "vision_llm"
+        final_txt = final_txt.strip()
         if final_txt:
             docs.append(
                 Document(
                     page_content=final_txt,
-                    metadata={"page": idx, "source": str(file_path), "parser": "vision_llm" if txt else "text_fallback"},
+                    metadata={"page": idx, "source": str(file_path), "parser": parser},
                 )
             )
     return docs
@@ -426,36 +460,63 @@ def _highlight_ranges(snippet: str, merchant: str, category: str) -> List[Tuple[
             merged.append((start, end))
     return merged
 
-BOILERPLATE_PENALTY_TERMS = [
-    "휴업·파산",
-    "해외 결제",
-    "해외 이용 안내",
-    "연체가산금리",
-    "고객센터 1577",
-    "문자메시지 전송서비스",
-    "무이자 할부",
-    "금융소비자",
-    "여신금융협회",
-]
+# ---------------------------------------------------------------------
+# Keyword ranking: BM25 over character bigrams, fused with vector ranking by RRF
+# ---------------------------------------------------------------------
+BM25_K1 = 1.5   # standard BM25 defaults
+BM25_B = 0.75
+RRF_K = 60      # standard Reciprocal Rank Fusion constant
 
 
-def _rerank_score(text: str, merchant: str, category: str) -> int:
-    score = 0
-    t_upper = text.upper()
-    m_clean = merchant.strip().upper()
-    if m_clean and m_clean in t_upper:
-        score += 8
-    for kw in CATEGORY_RERANK_TERMS.get(category, []):
-        if kw.upper() in t_upper:
-            score += 4
-    if not score:
-        return 0
-    if "%" in text or "할인" in text or "적립" in text:
-        score += 2
-    for bp in BOILERPLATE_PENALTY_TERMS:
-        if bp in text and bp not in merchant:
-            score -= 6
-    return score
+def _bigram_tokens(text: str) -> List[str]:
+    """Korean-friendly tokens: 2-character pieces inside each word, so particles
+    ('배달앱에서' vs '배달앱은') still share '배달', '달앱'."""
+    tokens: List[str] = []
+    for word in re.findall(r"[0-9a-z가-힣%]+", text.casefold()):
+        if len(word) == 1:
+            tokens.append(word)
+        else:
+            tokens.extend(word[i:i + 2] for i in range(len(word) - 1))
+    return tokens
+
+
+def _keyword_query(merchant: str, category: str) -> str:
+    """Merchant name + its industry name + that industry's usual wording in card terms."""
+    words = [merchant.strip(), category if category and category != "기타" else ""]
+    words += CATEGORY_RERANK_TERMS.get(category, [])
+    return " ".join(w for w in words if w)
+
+
+def _bm25_scores(query: str, texts: List[str]) -> List[float]:
+    """Okapi BM25 score of each text for the query (texts = one card's chunks)."""
+    docs = [_bigram_tokens(t) for t in texts]
+    n = len(docs)
+    if not n:
+        return []
+    avgdl = sum(len(d) for d in docs) / n or 1.0
+    q_terms = set(_bigram_tokens(query))
+    df = {t: sum(1 for d in docs if t in d) for t in q_terms}
+    scores = []
+    for d in docs:
+        tf: Dict[str, int] = {}
+        for t in d:
+            if t in q_terms:
+                tf[t] = tf.get(t, 0) + 1
+        s = 0.0
+        for t, f in tf.items():
+            idf = math.log((n - df[t] + 0.5) / (df[t] + 0.5) + 1.0)
+            s += idf * f * (BM25_K1 + 1) / (f + BM25_K1 * (1 - BM25_B + BM25_B * len(d) / avgdl))
+        scores.append(s)
+    return scores
+
+
+def _rrf_merge(rankings: List[List[str]], k: int = RRF_K) -> Dict[str, float]:
+    """Reciprocal Rank Fusion: score = sum of 1 / (k + rank) over the rankings that contain the item."""
+    fused: Dict[str, float] = {}
+    for ranking in rankings:
+        for rank, key in enumerate(ranking, start=1):
+            fused[key] = fused.get(key, 0.0) + 1.0 / (k + rank)
+    return fused
 
 
 def _extract_relevant_snippet(text: str, merchant: str, category: str, max_len: int = 280) -> str:
@@ -573,8 +634,11 @@ def search_terms(
     k: int = 3,
 ) -> List[dict]:
     """
-    Hybrid vector search + keyword reranking over real uploaded card PDFs in Chroma.
-    Prioritizes the 1st-ranked card's actual benefit clauses and demotes legal boilerplate.
+    Hybrid search over real uploaded card PDFs in Chroma, per card:
+    1) vector search (embedding similarity, top 10 chunks)
+    2) BM25 keyword search over all of the card's chunks (character bigrams;
+       query = merchant + industry + that industry's usual wording)
+    3) Reciprocal Rank Fusion of the two rankings (no hand-tuned weights).
     """
     vs = _get_vectorstore()
     # Reuse one query embedding across cards. The stored text also works offline.
@@ -598,31 +662,44 @@ def search_terms(
         }
 
     raw_hits: List[dict] = []
+    kw_query = _keyword_query(merchant or query, category)
 
     for idx, pid in enumerate(ordered_pdf_ids or [None]):
         where = {"pdf_id": pid} if pid else None
         keep = k
         if ordered_pdf_ids:
             keep = 2 if idx == 0 and len(ordered_pdf_ids) < 3 else 1
-        docs = []
+
+        # 1) vector ranking
+        vec_docs: List[Document] = []
         if vector is not None:
             try:
-                docs = vs.similarity_search_by_vector(vector, k=10, filter=where)
+                vec_docs = vs.similarity_search_by_vector(vector, k=10, filter=where)
             except Exception:
                 vector = None
-        if not any(_rerank_score(d.page_content, merchant or query, category) > 0 for d in docs):
-            rows = vs.get(where=where, include=["metadatas", "documents"])
-            docs = [Document(page_content=t, metadata=m or {}) for t, m in
+        # 2) BM25 ranking over all chunks of this card (also gives BM25 its document statistics)
+        rows = vs.get(where=where, include=["metadatas", "documents"])
+        all_docs = [Document(page_content=t, metadata=m or {}) for t, m in
                     zip(rows["documents"], rows["metadatas"]) if t]
-        items = [_to_item(d) for d in docs]
-        scored = [(_rerank_score(it["full_text"], merchant or query, category), it) for it in items]
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        positive = [it for score, it in scored[:keep] if score > 0]
-        if positive:
-            raw_hits.extend(positive)
+        items: Dict[str, dict] = {}
+        for d in [*vec_docs, *all_docs]:
+            it = _to_item(d)
+            items.setdefault(it["full_text"], it)
+        vec_rank = list(dict.fromkeys(_to_item(d)["full_text"] for d in vec_docs))
+        corpus = list(dict.fromkeys(_to_item(d)["full_text"] for d in all_docs)) or vec_rank
+        bm25 = _bm25_scores(kw_query, corpus)
+        bm25_rank = [key for s, key in sorted(zip(bm25, corpus), key=lambda p: p[0], reverse=True) if s > 0][:10]
+        # 3) Reciprocal Rank Fusion
+        fused = _rrf_merge([vec_rank, bm25_rank])
+        order = sorted(fused, key=lambda key: fused[key], reverse=True)
+        if not ordered_pdf_ids:
+            # Searching every card at once: keep only chunks that actually mention the merchant/industry
+            order = [key for key in order if key in bm25_rank]
+        if order:
+            raw_hits.extend(items[key] for key in order[:keep])
         elif items and ordered_pdf_ids:
-            # Generic PDF fallback: return top vector/document hit even when keyword rerank is 0
-            raw_hits.extend(items[:keep])
+            # Nothing ranked (no embeddings and no keyword match): return the card's first chunk
+            raw_hits.extend(list(items.values())[:keep])
         if len(raw_hits) >= k:
             break
 

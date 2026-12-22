@@ -156,6 +156,11 @@ async def upload_card_pdf(file: UploadFile = File(...)):
         chunks=0,
     )
 
+    db.save_pdf_pages(rec["id"], [
+        (int(d.metadata.get("page", 0)) + 1, d.page_content or "", str(d.metadata.get("parser", "")))
+        for d in raw_docs
+    ])
+
     chunk_count = rag.ingest_documents_to_chroma(
         raw_docs=raw_docs,
         pdf_id=rec["id"],

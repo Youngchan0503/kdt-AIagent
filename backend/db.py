@@ -81,6 +81,16 @@ def init_db() -> None:
                 better_card TEXT NOT NULL,
                 missed_amount INTEGER NOT NULL
             );
+
+            -- Full page text (Vision Markdown or text fallback) kept apart from the 600-char Chroma chunks,
+            -- so the agent and summaries can read a whole page without stitching overlapping chunks.
+            CREATE TABLE IF NOT EXISTS pdf_pages (
+                pdf_id TEXT NOT NULL,
+                page INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                parser TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (pdf_id, page)
+            );
             """
         )
 
@@ -416,7 +426,24 @@ def delete_pdf_only(pdf_id: str) -> bool:
         if cur.rowcount == 0:
             return False
         conn.execute("UPDATE cards SET pdf_id = NULL WHERE pdf_id = ?", (pdf_id,))
+        conn.execute("DELETE FROM pdf_pages WHERE pdf_id = ?", (pdf_id,))
         return True
+
+
+def save_pdf_pages(pdf_id: str, pages: List[Tuple[int, str, str]]) -> int:
+    """Replace the stored full page texts of a PDF. pages: (1-based page, text, parser)."""
+    rows = [(pdf_id, int(pg), txt.strip(), parser or "") for pg, txt, parser in pages if (txt or "").strip()]
+    with get_conn() as conn:
+        conn.execute("DELETE FROM pdf_pages WHERE pdf_id = ?", (pdf_id,))
+        conn.executemany("INSERT INTO pdf_pages (pdf_id, page, text, parser) VALUES (?,?,?,?)", rows)
+    return len(rows)
+
+
+def get_pdf_page(pdf_id: str, page: int) -> Optional[str]:
+    """Stored full text of one PDF page (1-based), or None if the PDF was ingested before pages were kept."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT text FROM pdf_pages WHERE pdf_id = ? AND page = ?", (pdf_id, int(page))).fetchone()
+    return row["text"] if row else None
 
 
 # =====================================================================
